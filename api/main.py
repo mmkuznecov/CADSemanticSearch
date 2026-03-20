@@ -38,6 +38,7 @@ from embedders.physics import (  # noqa: F401 – registers on import
     SphericalHarmonicsEmbedder,
     GlobalGeometricEmbedder,
 )
+from embedders.hunyuan3d import Hunyuan3DEmbedder  # noqa: F401 – registers on import
 from indexer.faiss_index import CADIndex
 
 log = logging.getLogger(__name__)

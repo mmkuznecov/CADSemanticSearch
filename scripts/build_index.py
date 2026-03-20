@@ -33,7 +33,9 @@ from embedders.physics import (  # noqa: F401
     GlobalGeometricEmbedder,
     ShapeDistributionEmbedder,
     MinkowskiFunctionalEmbedder,
+    SphericalHarmonicsEmbedder,
 )
+from embedders.hunyuan3d import Hunyuan3DEmbedder  # noqa: F401  — registers on import
 from embedders.base import EmbedderRegistry
 from indexer.faiss_index import CADIndex
 
