@@ -200,3 +200,5 @@ data/
 Thumbs.db
 *.swp
 *.swo
+
+uv.lock
