@@ -202,3 +202,5 @@ Thumbs.db
 *.swo
 
 uv.lock
+
+.env.production
