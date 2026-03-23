@@ -204,3 +204,5 @@ Thumbs.db
 uv.lock
 
 .env.production
+
+temp/

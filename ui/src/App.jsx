@@ -6,7 +6,7 @@ import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { PLYLoader } from "three/addons/loaders/PLYLoader.js";
 
 // ─── Config ──────────────────────────────────────────────────
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API_BASE = import.meta.env.VITE_API_URL || "/api";
 const EMBEDDERS = ["fused", "global_geom", "shape_dist", "minkowski"];
 
 // ─── Error Boundary ───────────────────────────────────────────
