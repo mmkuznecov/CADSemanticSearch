@@ -1,18 +1,18 @@
 import { useState, useRef, useCallback, useEffect, useMemo, Component } from "react";
 import * as THREE from "three";
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { PLYLoader } from "three/addons/loaders/PLYLoader.js";
 
 // ─── Config ───────────────────────────────────────────────────
-// const API_BASE = import.meta.env.VITE_API_URL || "/api";
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const EMBEDDERS = ["fused", "global_geom", "shape_dist", "minkowski", "yarotsky"];
 
 // ─── Feature-map constants ────────────────────────────────────
 const FEATURE_CHANNELS = ["SA", "EV0", "EV1", "EV2", "VAD", "EAD", "VE"];
 const FEAT_RES_OPTIONS = [8, 16, 24];
+
 const CHANNEL_LABELS = {
   SA:  "Surface Area",
   EV0: "EV₀ (scatter)",
@@ -23,7 +23,18 @@ const CHANNEL_LABELS = {
   VE:  "Vol Element",
 };
 
-// Compact number formatter for colorbar labels
+// Longer help text shown in the legend panel. One short sentence per
+// channel, written so a CAD engineer can skim them.
+const CHANNEL_HELP = {
+  SA:  "Per-voxel surface area. Bright = lots of mesh surface passes through this cell. Sum across voxels = total mesh area.",
+  EV0: "Smallest eigenvalue (normalised) of the local quadratic form of surface normals. High in voxels where normals span all 3 directions — corners and complex regions.",
+  EV1: "Middle eigenvalue (normalised). High where normals lie roughly in a plane (curved sheets, fillets, tubes).",
+  EV2: "Largest eigenvalue (normalised). High where all normals point the same way — flat planar regions.",
+  VAD: "Vertex angular defect (proxy for Gaussian curvature). Concentrated at sharp corners. Sum / (2π) ≈ Euler characteristic.",
+  EAD: "Signed dihedral × edge-length-in-voxel (proxy for mean curvature). Positive on convex edges, negative on concave. Bright on every sharp ridge.",
+  VE:  "Volume-element from the divergence theorem (v · n dA / 6). Per-voxel partial contribution to total enclosed volume.",
+};
+
 function fmtNum(v) {
   if (v === undefined || v === null || isNaN(v)) return "—";
   const a = Math.abs(v);
@@ -61,7 +72,7 @@ const CSS = `
   :root {
     --bg: #0a0a0f; --surface: #12121a; --surface2: #1a1a27;
     --border: #2a2a3f; --accent: #e85d26; --accent2: #f09b5a;
-    --green: #4ade80; --text: #e8e8f0; --muted: #6b6b8a;
+    --green: #4ade80; --blue: #60a5fa; --text: #e8e8f0; --muted: #6b6b8a;
     --mono: 'JetBrains Mono', monospace; --sans: 'Space Grotesk', sans-serif;
   }
   html, body, #root { height:100%; width:100%; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; overflow:hidden; }
@@ -105,7 +116,6 @@ const CSS = `
   .compare-btn:hover { border-color:var(--green); color:var(--green); }
   .compare-btn.active { background:rgba(74,222,128,.15); border-color:var(--green); color:var(--green); }
 
-  /* ── Canvas area ── */
   .canvas-area { position:relative; background:var(--bg); overflow:hidden; display:flex; flex-direction:column; }
   .canvas-area canvas { display:block; }
   .viewers-row { flex:1; display:flex; overflow:hidden; min-height:0; }
@@ -119,8 +129,8 @@ const CSS = `
   .canvas-empty-icon { font-size:48px; opacity:.08; }
   .canvas-empty-text { font-size:12px; color:var(--muted); font-family:var(--mono); text-align:center; line-height:1.8; }
 
-  /* ── Feature map tab bar ── */
-  .view-tab-bar { flex:0 0 auto; display:flex; align-items:center; gap:4px; padding:5px 10px; background:var(--surface); border-bottom:1px solid var(--border); flex-wrap:wrap; row-gap:4px; }
+  /* ── Tab bars ── */
+  .view-tab-bar, .compare-sub-bar { flex:0 0 auto; display:flex; align-items:center; gap:4px; padding:5px 10px; background:var(--surface); border-bottom:1px solid var(--border); flex-wrap:wrap; row-gap:4px; }
   .view-tab-btn { padding:4px 12px; border:1px solid var(--border); border-radius:4px; background:transparent; color:var(--muted); font-family:var(--mono); font-size:10px; cursor:pointer; transition:all .15s; white-space:nowrap; }
   .view-tab-btn:hover { color:var(--text); }
   .view-tab-btn.active { background:var(--accent); border-color:var(--accent); color:#fff; }
@@ -131,17 +141,25 @@ const CSS = `
   .feat-res-btn { padding:3px 8px; border:1px solid var(--border); border-radius:3px; background:transparent; color:var(--muted); font-family:var(--mono); font-size:9px; cursor:pointer; transition:all .12s; white-space:nowrap; }
   .feat-res-btn:hover { color:var(--text); }
   .feat-res-btn.active { background:var(--surface2); border-color:var(--accent); color:var(--accent); }
+  .feat-help-btn { padding:3px 8px; border:1px solid var(--border); border-radius:3px; background:transparent; color:var(--muted); font-family:var(--mono); font-size:9px; cursor:pointer; transition:all .12s; white-space:nowrap; }
+  .feat-help-btn:hover, .feat-help-btn.active { color:var(--accent2); border-color:rgba(240,155,90,.4); background:rgba(240,155,90,.06); }
 
-  /* ── Feature map overlays ── */
   .feat-wrap { flex:1; position:relative; overflow:hidden; min-height:0; }
   .feat-colorbar { position:absolute; right:14px; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; align-items:center; gap:4px; pointer-events:none; z-index:10; }
   .feat-colorbar-gradient { width:13px; height:110px; border-radius:3px; border:1px solid rgba(255,255,255,.08); background:linear-gradient(to top,hsl(240,100%,20%),hsl(180,100%,33%),hsl(120,100%,43%),hsl(60,100%,54%),hsl(0,100%,65%)); }
   .feat-colorbar-val { font-family:var(--mono); font-size:8px; color:var(--muted); }
   .feat-stats { position:absolute; bottom:12px; left:50%; transform:translateX(-50%); background:rgba(10,10,15,.8); backdrop-filter:blur(6px); border:1px solid var(--border); border-radius:4px; padding:3px 10px; font-family:var(--mono); font-size:9px; color:var(--muted); pointer-events:none; white-space:nowrap; }
 
-  /* ── Feedback bar ── */
-  .feedback-bar { flex:0 0 auto; border-top:1px solid var(--border); background:var(--surface); padding:10px 16px; display:flex; gap:10px; align-items:flex-end; }
-  .feedback-textarea { flex:1; background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-family:var(--mono); font-size:11px; padding:8px 10px; resize:none; outline:none; min-height:52px; max-height:120px; line-height:1.5; }
+  /* ── Feature legend panel ── */
+  .feat-legend { background:var(--surface); border-bottom:1px solid var(--border); padding:10px 16px; display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:8px 18px; }
+  .feat-legend-item { display:flex; gap:8px; align-items:flex-start; }
+  .feat-legend-key { font-family:var(--mono); font-size:10px; font-weight:600; color:var(--accent2); min-width:36px; flex:0 0 auto; padding-top:1px; }
+  .feat-legend-body { font-size:10px; color:var(--text); line-height:1.45; }
+  .feat-legend-body strong { color:var(--accent2); }
+
+  /* ── Feedback / align bar ── */
+  .feedback-bar { flex:0 0 auto; border-top:1px solid var(--border); background:var(--surface); padding:10px 16px; display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
+  .feedback-textarea { flex:1 1 220px; background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-family:var(--mono); font-size:11px; padding:8px 10px; resize:none; outline:none; min-height:52px; max-height:120px; line-height:1.5; }
   .feedback-textarea:focus { border-color:var(--accent); }
   .feedback-textarea::placeholder { color:var(--muted); }
   .feedback-actions { display:flex; flex-direction:column; gap:6px; flex:0 0 auto; }
@@ -152,6 +170,22 @@ const CSS = `
   .clear-compare-btn:hover { border-color:var(--accent); color:var(--accent); }
   .feedback-saved { font-size:10px; font-family:var(--mono); color:var(--green); text-align:center; }
   .feedback-error { font-size:10px; font-family:var(--mono); color:#ff8080; text-align:center; }
+
+  /* ── Align controls ── */
+  .align-group { display:flex; flex-direction:column; gap:6px; flex:0 0 auto; padding:6px 10px; background:var(--surface2); border:1px solid var(--border); border-radius:6px; }
+  .align-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .align-btn { padding:6px 14px; background:var(--blue); color:#0a0a0f; border:none; border-radius:5px; font-family:var(--mono); font-size:11px; font-weight:700; cursor:pointer; transition:opacity .15s; white-space:nowrap; display:flex; align-items:center; gap:6px; }
+  .align-btn:hover:not(:disabled) { opacity:.85; }
+  .align-btn:disabled { opacity:.45; cursor:not-allowed; }
+  .align-btn.reset { background:transparent; color:var(--muted); border:1px solid var(--border); font-weight:400; }
+  .align-btn.reset:hover { border-color:var(--accent); color:var(--accent); background:transparent; opacity:1; }
+  .align-check { display:flex; align-items:center; gap:6px; font-family:var(--mono); font-size:10px; color:var(--muted); cursor:pointer; user-select:none; padding:3px 6px; border-radius:4px; transition:background .12s; }
+  .align-check:hover { background:rgba(96,165,250,.08); color:var(--text); }
+  .align-check.on { color:var(--blue); }
+  .align-check input { cursor:pointer; accent-color:var(--blue); }
+  .align-stats { font-family:var(--mono); font-size:9px; color:var(--muted); line-height:1.5; }
+  .align-stats b { color:var(--accent2); }
+  .align-stats .rms-final { color:var(--green); }
 
   .spinner { width:14px; height:14px; border:2px solid rgba(255,255,255,.2); border-top-color:#fff; border-radius:50%; animation:spin .7s linear infinite; display:inline-block; }
   @keyframes spin { to { transform:rotate(360deg); } }
@@ -221,11 +255,103 @@ function useLocalMesh() {
   return { geometry, file, load };
 }
 
+// ─── Camera sync helper ───────────────────────────────────────
+//
+// Mounted INSIDE a <Canvas>, this component bridges the local OrbitControls
+// to an app-level shared view state {position, target, zoom} so multiple
+// canvases can move in lockstep.
+//
+// Two responsibilities:
+//   • Push: subscribe to local 'change' events, broadcast our view to shared
+//   • Pull: when shared state changes externally, apply it to our camera
+//
+// Echo-loop prevention:
+//   When we apply a pulled state, controls.update() fires 'change'
+//   synchronously. We set applyingRef.current=true *before* update() and
+//   release on the next microtask — any 'change' fired during apply is
+//   ignored by our push handler. Released-microtask timing matters because
+//   user-initiated 'change' events are always followed by an event-loop
+//   tick (macrotask), so legitimate user broadcasts are never blocked.
+//
+// "Same view" guard:
+//   Before applying, compare current camera to shared state. If they match
+//   (typical when WE just broadcast this state), skip apply. Prevents an
+//   unnecessary re-render + spurious 'change' event.
+
+function CameraSync({ enabled, sharedView, setSharedView }) {
+  const camera     = useThree(s => s.camera);
+  const controls   = useThree(s => s.controls);
+  const applyingRef = useRef(false);
+
+  // ── Push: local change → shared state ────────────────────
+  useEffect(() => {
+    if (!controls || !enabled) return;
+    const onChange = () => {
+      if (applyingRef.current) return;          // echo from our own apply
+      setSharedView({
+        position: camera.position.toArray(),
+        target:   controls.target.toArray(),
+        zoom:     camera.zoom,
+      });
+    };
+    controls.addEventListener("change", onChange);
+    return () => controls.removeEventListener("change", onChange);
+  }, [controls, camera, enabled, setSharedView]);
+
+  // ── Pull: shared state → local camera ───────────────────
+  useEffect(() => {
+    if (!sharedView || !controls || !enabled) return;
+    const cp = camera.position, ct = controls.target;
+    const sp = sharedView.position, st = sharedView.target;
+    const same =
+      Math.abs(cp.x - sp[0]) < 1e-5 && Math.abs(cp.y - sp[1]) < 1e-5 &&
+      Math.abs(cp.z - sp[2]) < 1e-5 &&
+      Math.abs(ct.x - st[0]) < 1e-5 && Math.abs(ct.y - st[1]) < 1e-5 &&
+      Math.abs(ct.z - st[2]) < 1e-5 &&
+      (sharedView.zoom == null || Math.abs(camera.zoom - sharedView.zoom) < 1e-5);
+    if (same) return;
+
+    applyingRef.current = true;
+    camera.position.fromArray(sharedView.position);
+    controls.target.fromArray(sharedView.target);
+    if (sharedView.zoom != null && camera.zoom !== sharedView.zoom) {
+      camera.zoom = sharedView.zoom;
+      camera.updateProjectionMatrix();
+    }
+    controls.update();  // fires 'change' synchronously — flag blocks echo
+    queueMicrotask(() => { applyingRef.current = false; });
+  }, [sharedView, camera, controls, enabled]);
+
+  return null;
+}
+
 // ─── 3D Components ────────────────────────────────────────────
 
-function SpinningMesh({ geometry, spin = true }) {
+function SpinningMesh({ geometry, spin = true, matrix = null }) {
   const ref = useRef();
   useFrame((_, dt) => { if (spin && ref.current) ref.current.rotation.y += dt * 0.35; });
+
+  const m4 = useMemo(() => {
+    if (!matrix || matrix.length !== 16) return null;
+    const m = new THREE.Matrix4();
+    m.set(...matrix);
+    return m;
+  }, [matrix]);
+
+  useEffect(() => {
+    if (!ref.current) return;
+    if (m4) {
+      ref.current.matrix.copy(m4);
+      ref.current.matrixAutoUpdate = false;
+    } else {
+      ref.current.matrix.identity();
+      ref.current.matrixAutoUpdate = true;
+      ref.current.position.set(0, 0, 0);
+      ref.current.rotation.set(0, 0, 0);
+      ref.current.scale.set(1, 1, 1);
+    }
+  }, [m4]);
+
   return (
     <mesh ref={ref} geometry={geometry}>
       <meshStandardMaterial color="#e85d26" roughness={0.4} metalness={0.1}
@@ -246,32 +372,30 @@ function Scene({ geometry, interactive = false, spin = true }) {
   );
 }
 
-// ─── Voxel Grid (Three.js InstancedMesh) ─────────────────────
-//
-// Scale notes:
-//   • API returns normalised mesh in (-1,1)³.  Voxel indices i ∈ [0, res-1].
-//   • World centre of voxel i  =  (i + 0.5) / res * 2 - 1
-//     → maps [0, res-1] symmetrically to [−(1 − 1/res), +(1 − 1/res)]
-//   • Voxel side = 2/res × 0.88  (12% gap keeps individual cubes visible)
-//
-// Colormap (blue → green → red), robust to outliers via percentile clipping:
-//   - normalise t = (v − v_p02) / (v_p98 − v_p02), clamped to [0, 1]
-//   - H = (1 − t) × 240°,  S = 100%,  L = 20% + 45% × t
-//
-// NOTE — material:
-//   We do NOT set `vertexColors` on the material.  In Three.js, that flag
-//   activates the USE_COLOR shader path which expects a per-vertex `color`
-//   attribute on the geometry; boxGeometry has none, so WebGL substitutes
-//   zeros and EVERY voxel renders solid black regardless of setColorAt.
-//   With vertexColors off, USE_INSTANCING_COLOR auto-activates as soon as
-//   setColorAt creates the instanceColor buffer, and the per-instance
-//   colors are picked up correctly.
+// ─── Voxel Grid ───────────────────────────────────────────────
 
-function VoxelGrid({ data, channel }) {
+function VoxelGrid({ data, channel, matrix = null }) {
   const instanceRef = useRef();
   const { n_voxels: count, resolution: res, positions } = data;
 
-  // Recompute instance matrices only when data (positions/resolution) changes
+  const m4 = useMemo(() => {
+    if (!matrix || matrix.length !== 16) return null;
+    const m = new THREE.Matrix4();
+    m.set(...matrix);
+    return m;
+  }, [matrix]);
+
+  useEffect(() => {
+    if (!instanceRef.current) return;
+    if (m4) {
+      instanceRef.current.matrix.copy(m4);
+      instanceRef.current.matrixAutoUpdate = false;
+    } else {
+      instanceRef.current.matrix.identity();
+      instanceRef.current.matrixAutoUpdate = true;
+    }
+  }, [m4]);
+
   const matrices = useMemo(() => {
     const voxelSz = (2.0 / res) * 0.88;
     const mats    = [];
@@ -288,34 +412,21 @@ function VoxelGrid({ data, channel }) {
     return mats;
   }, [data]);  // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Recompute colors when channel (or underlying data) changes.
-  //
-  // Robust normalisation: clip values to the 2nd–98th percentile range
-  // before mapping to colour.  A handful of extreme values (e.g. a high
-  // VAD spike at a sharp corner, or a single voxel containing several
-  // overlapping faces) would otherwise compress all interior voxels into
-  // a single dark colour-band; percentile clipping preserves variation
-  // in the body of the distribution.
   const colors = useMemo(() => {
     const vals = data.features[channel] ?? [];
     if (!vals.length) return [];
-
-    // Percentile-based clipping for robust dynamic range.
-    // We sort a copy so the original array isn't mutated.
     const sorted = Float64Array.from(vals).sort();
     const lo_idx = Math.floor(sorted.length * 0.02);
     const hi_idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98));
     const vmin = sorted[lo_idx];
     const vmax = sorted[hi_idx];
     const range = (vmax - vmin) || 1;
-
     return vals.map(v => {
       const t = Math.max(0, Math.min(1, (v - vmin) / range));
       return new THREE.Color().setHSL((1 - t) * 0.667, 1.0, 0.2 + 0.45 * t);
     });
   }, [data, channel]);
 
-  // Push matrices + colors to the GPU after React renders
   useEffect(() => {
     const mesh = instanceRef.current;
     if (!mesh || !count) return;
@@ -326,28 +437,22 @@ function VoxelGrid({ data, channel }) {
   }, [matrices, colors]);
 
   if (!count) return null;
-
   return (
-    // key forces InstancedMesh recreation when count changes between fetches
     <instancedMesh ref={instanceRef}
       key={`${res}_${count}`}
       args={[undefined, undefined, count]}>
       <boxGeometry args={[1, 1, 1]} />
-      {/*
-        IMPORTANT: do NOT set `vertexColors` here — see VoxelGrid comment.
-        Per-instance colors flow through `instanceColor` (set via
-        `setColorAt`) automatically when this attribute is absent.
-      */}
       <meshStandardMaterial roughness={0.35} metalness={0.05} />
     </instancedMesh>
   );
 }
 
 // ─── Feature Map View ─────────────────────────────────────────
+// Accepts optional `sync` prop = { enabled, sharedView, setSharedView }.
+// When given, mounts CameraSync inside the Canvas.
 
-function FeatureMapView({ data, channel, loading, queryFile }) {
-  // Compute min/max for colorbar labels — also percentile-clipped so the
-  // labels match the actual mapped range, not the raw extrema.
+function FeatureMapView({ data, channel, loading, queryFile, alignMatrix = null,
+                          label = null, sync = null }) {
   const { vmin, vmax } = useMemo(() => {
     const vals = data?.features?.[channel] ?? [];
     if (!vals.length) return { vmin: 0, vmax: 1 };
@@ -361,7 +466,6 @@ function FeatureMapView({ data, channel, loading, queryFile }) {
 
   return (
     <div className="feat-wrap">
-      {/* ── Main canvas (visible when data loaded) ── */}
       {hasData && (
         <ErrorBoundary>
           <Canvas
@@ -373,14 +477,14 @@ function FeatureMapView({ data, channel, loading, queryFile }) {
             <ambientLight intensity={0.55} />
             <directionalLight position={[6, 9, 6]}   intensity={0.9} />
             <directionalLight position={[-4,-2,-4]}   intensity={0.25} color="#4060ff" />
-            <VoxelGrid data={data} channel={channel} />
+            <VoxelGrid data={data} channel={channel} matrix={alignMatrix} />
             <OrbitControls makeDefault enableDamping dampingFactor={0.05}
               target={[0, 0, 0]} />
+            {sync && <CameraSync {...sync} />}
           </Canvas>
         </ErrorBoundary>
       )}
 
-      {/* ── Empty / loading state ── */}
       {(!hasData) && (
         <div className="canvas-empty">
           {loading ? (
@@ -407,7 +511,6 @@ function FeatureMapView({ data, channel, loading, queryFile }) {
         </div>
       )}
 
-      {/* ── Updating overlay (show while re-fetching with old data visible) ── */}
       {loading && hasData && (
         <div style={{
           position:"absolute", top:10, left:"50%", transform:"translateX(-50%)",
@@ -421,7 +524,6 @@ function FeatureMapView({ data, channel, loading, queryFile }) {
         </div>
       )}
 
-      {/* ── Colorbar ── */}
       {hasData && (
         <div className="feat-colorbar">
           <span className="feat-colorbar-val">{fmtNum(vmax)}</span>
@@ -430,14 +532,62 @@ function FeatureMapView({ data, channel, loading, queryFile }) {
         </div>
       )}
 
-      {/* ── Stats badge ── */}
       {hasData && (
         <div className="feat-stats">
+          {label ? <><b>{label}</b> · </> : null}
           {data.n_voxels.toLocaleString()} voxels · {data.resolution}³ grid ·{" "}
           {CHANNEL_LABELS[channel] ?? channel}
         </div>
       )}
     </div>
+  );
+}
+
+// ─── Feature legend panel ─────────────────────────────────────
+
+function FeatureLegend() {
+  return (
+    <div className="feat-legend">
+      {FEATURE_CHANNELS.map(ch => (
+        <div key={ch} className="feat-legend-item">
+          <span className="feat-legend-key">{ch}</span>
+          <span className="feat-legend-body">
+            <strong>{CHANNEL_LABELS[ch]}.</strong> {CHANNEL_HELP[ch]}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── Feature controls (channel + resolution + legend toggle) ──
+
+function FeatureControls({ channel, setChannel, resolution, setResolution,
+                          helpOpen, setHelpOpen }) {
+  return (
+    <>
+      {FEATURE_CHANNELS.map(ch => (
+        <button key={ch}
+          className={`feat-ch-btn${channel === ch ? " active" : ""}`}
+          title={CHANNEL_LABELS[ch]}
+          onClick={() => setChannel(ch)}
+        >{ch}</button>
+      ))}
+      <div className="tab-divider" />
+      <span style={{ fontSize:9, color:"var(--muted)", fontFamily:"var(--mono)" }}>res:</span>
+      {FEAT_RES_OPTIONS.map(r => (
+        <button key={r}
+          className={`feat-res-btn${resolution === r ? " active" : ""}`}
+          onClick={() => setResolution(r)}
+        >{r}</button>
+      ))}
+      <div className="tab-divider" />
+      <button
+        className={`feat-help-btn${helpOpen ? " active" : ""}`}
+        title="Show / hide channel explanations"
+        onClick={() => setHelpOpen(o => !o)}
+      >? legend</button>
+    </>
   );
 }
 
@@ -487,9 +637,11 @@ function ResultCard({ result, isActive, isCompared, onClick, onCompare, maxScore
   );
 }
 
-// ─── Split Viewer ─────────────────────────────────────────────
+// ─── Split mesh viewer (query [maybe aligned] | comparison) ───
+// Both halves get CameraSync wired to the shared view state.
 
-function SplitViewer({ queryGeom, compareResult }) {
+function SplitMeshViewer({ queryGeom, compareResult, alignMatrix,
+                           sync = null }) {
   const { geometry: remoteGeom } = useRemoteMesh(
     compareResult ? `${API_BASE}${compareResult.mesh_url}` : null
   );
@@ -504,8 +656,9 @@ function SplitViewer({ queryGeom, compareResult }) {
               <ambientLight intensity={0.3} />
               <directionalLight position={[8,10,6]} intensity={1.5} castShadow />
               <directionalLight position={[-6,-4,-4]} intensity={0.4} color="#4060ff" />
-              <SpinningMesh geometry={queryGeom} spin={false} />
+              <SpinningMesh geometry={queryGeom} spin={false} matrix={alignMatrix} />
               <OrbitControls makeDefault enableDamping dampingFactor={0.05} />
+              {sync && <CameraSync {...sync} />}
             </Canvas>
           </ErrorBoundary>
         ) : (
@@ -514,7 +667,9 @@ function SplitViewer({ queryGeom, compareResult }) {
             <div className="canvas-empty-text">upload a mesh first</div>
           </div>
         )}
-        <div className="viewer-label">Query mesh</div>
+        <div className="viewer-label">
+          Query mesh{alignMatrix ? " · aligned" : ""}
+        </div>
       </div>
       <div className="viewer-half">
         {remoteGeom ? (
@@ -527,6 +682,7 @@ function SplitViewer({ queryGeom, compareResult }) {
               <directionalLight position={[-6,-4,-4]} intensity={0.4} color="#4060ff" />
               <SpinningMesh geometry={remoteGeom} spin={false} />
               <OrbitControls makeDefault enableDamping dampingFactor={0.05} />
+              {sync && <CameraSync {...sync} />}
             </Canvas>
           </ErrorBoundary>
         ) : (
@@ -545,10 +701,40 @@ function SplitViewer({ queryGeom, compareResult }) {
   );
 }
 
+// ─── Split feature viewer (query | comparison voxel features) ─
+
+function SplitFeatureViewer({ queryData, queryFile, compareData, compareResult,
+                              channel, loading, alignMatrix, sync = null }) {
+  return (
+    <div className="viewers-row">
+      <div className="viewer-half">
+        <FeatureMapView
+          data={queryData}
+          channel={channel}
+          loading={loading.query}
+          queryFile={queryFile}
+          alignMatrix={alignMatrix}
+          label="Query"
+          sync={sync}
+        />
+      </div>
+      <div className="viewer-half">
+        <FeatureMapView
+          data={compareData}
+          channel={channel}
+          loading={loading.compare}
+          queryFile={compareResult}
+          label={compareResult ? `ABC-${compareResult.model_id}` : null}
+          sync={sync}
+        />
+      </div>
+    </div>
+  );
+}
+
 // ─── Main App ─────────────────────────────────────────────────
 
 export default function App() {
-  // ── Existing state ────────────────────────────────────────
   const [results,       setResults]       = useState([]);
   const [selectedId,    setSelectedId]    = useState(null);
   const [compareId,     setCompareId]     = useState(null);
@@ -565,11 +751,29 @@ export default function App() {
   const [saveMsg,       setSaveMsg]       = useState(null);
 
   // ── Feature-map state ──────────────────────────────────────
-  const [viewMode,       setViewMode]       = useState("model");   // "model" | "features"
+  const [viewMode,       setViewMode]       = useState("model");
   const [featureData,    setFeatureData]    = useState(null);
+  const [featureDataB,   setFeatureDataB]   = useState(null);
   const [featChannel,    setFeatChannel]    = useState("VAD");
   const [featResolution, setFeatResolution] = useState(16);
   const [featLoading,    setFeatLoading]    = useState(false);
+  const [featLoadingB,   setFeatLoadingB]   = useState(false);
+  const [legendOpen,     setLegendOpen]     = useState(false);
+
+  // ── Compare-mode state ─────────────────────────────────────
+  const [compareMode, setCompareMode] = useState("mesh");      // "mesh" | "features"
+  const [alignMatrix, setAlignMatrix] = useState(null);
+  const [aligning,    setAligning]    = useState(false);
+  const [alignStats,  setAlignStats]  = useState(null);
+  const [alignError,  setAlignError]  = useState(null);
+
+  // ── Camera sync state (NEW) ───────────────────────────────
+  // cameraSync default ON: comparison is the primary use case for the
+  // checkbox, and keeping both viewers in lockstep is what makes side-by-
+  // side comparison actually useful. The user can opt out with the
+  // checkbox when they want to inspect a single mesh independently.
+  const [cameraSync, setCameraSync] = useState(true);
+  const [sharedView, setSharedView] = useState(null);  // {position, target, zoom} | null
 
   const fileInputRef = useRef();
   const { geometry: queryGeom, file: queryFile, load: loadLocal } = useLocalMesh();
@@ -584,6 +788,15 @@ export default function App() {
   );
   const maxScore = results.length > 0 ? Math.max(...results.map(r => r.score)) : 1;
 
+  // Compose the sync prop bundle once — passed down to all compare-mode
+  // canvases. Only "live" when comparing (no point syncing standalone
+  // single-viewer modes).
+  const syncProps = useMemo(() => ({
+    enabled: cameraSync && comparing,
+    sharedView,
+    setSharedView,
+  }), [cameraSync, comparing, sharedView]);
+
   // ── Startup health check ───────────────────────────────────
   useEffect(() => {
     fetch(`${API_BASE}/health`)
@@ -592,20 +805,34 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // ── Clear stale feature data when query file changes ───────
+  // ── Clear stale state when query file changes ─────────────
   useEffect(() => {
     setFeatureData(null);
+    setFeatureDataB(null);
+    setAlignMatrix(null);
+    setAlignStats(null);
+    setAlignError(null);
+    setSharedView(null);
   }, [queryFile]);
 
-  // ── Fetch voxel features when in features mode ─────────────
-  // Cancels in-flight request if file/resolution/mode changes.
+  // ── Clear comparison-target state when target changes ─────
   useEffect(() => {
-    if (viewMode !== "features") return;
+    setFeatureDataB(null);
+    setAlignMatrix(null);
+    setAlignStats(null);
+    setAlignError(null);
+    setSharedView(null);
+  }, [compareId]);
+
+  // ── Fetch QUERY voxel features ────────────────────────────
+  useEffect(() => {
+    const wantFeatures =
+      viewMode === "features" || (comparing && compareMode === "features");
+    if (!wantFeatures) return;
     if (!queryFile) { setFeatureData(null); return; }
 
     let cancelled = false;
     setFeatLoading(true);
-
     const form = new FormData();
     form.append("file",       queryFile);
     form.append("resolution", featResolution);
@@ -616,7 +843,25 @@ export default function App() {
       .catch(() => { if (!cancelled) setFeatLoading(false); });
 
     return () => { cancelled = true; };
-  }, [viewMode, queryFile, featResolution]);
+  }, [viewMode, queryFile, featResolution, comparing, compareMode]);
+
+  // ── Fetch COMPARE voxel features ──────────────────────────
+  useEffect(() => {
+    if (!comparing || compareMode !== "features" || !compareResult) return;
+
+    let cancelled = false;
+    setFeatLoadingB(true);
+    const form = new FormData();
+    form.append("model_id",   compareResult.model_id);
+    form.append("resolution", featResolution);
+
+    fetch(`${API_BASE}/features/voxelize_by_id`, { method: "POST", body: form })
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => { if (!cancelled) { setFeatureDataB(d); setFeatLoadingB(false); } })
+      .catch(() => { if (!cancelled) setFeatLoadingB(false); });
+
+    return () => { cancelled = true; };
+  }, [comparing, compareMode, compareResult, featResolution]);
 
   // ── File handling ──────────────────────────────────────────
   const handleFile = useCallback((f) => {
@@ -665,7 +910,48 @@ export default function App() {
     }
   };
   const clearCompare = () => {
-    setCompareId(null); setCompareResult(null); setComment(""); setSaveMsg(null);
+    setCompareId(null); setCompareResult(null);
+    setComment(""); setSaveMsg(null);
+    setAlignMatrix(null); setAlignStats(null); setAlignError(null);
+    setCompareMode("mesh");
+    setSharedView(null);
+  };
+
+  // ── Align ─────────────────────────────────────────────────
+  // rotation_only is no longer exposed in the UI — the API param remains
+  // available for programmatic callers, but the checkbox now governs
+  // camera synchronisation instead.
+  const runAlign = async () => {
+    if (!queryFile || !compareResult) return;
+    setAligning(true); setAlignError(null);
+    const form = new FormData();
+    form.append("source_file",     queryFile);
+    form.append("target_model_id", compareResult.model_id);
+    form.append("n_points",        "4096");
+    form.append("trimmed_ratio",   "0.8");
+    try {
+      const res  = await fetch(`${API_BASE}/align`, { method:"POST", body:form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setAlignMatrix(data.matrix);
+      setAlignStats({
+        rms_initial: data.rms_initial,
+        rms_pca:     data.rms_pca,
+        rms_final:   data.rms_final,
+        iterations:  data.iterations,
+        target_cached: !!data.target_cached,
+      });
+    } catch(err) {
+      setAlignError(err.message);
+    } finally {
+      setAligning(false);
+    }
+  };
+
+  const resetAlign = () => {
+    setAlignMatrix(null);
+    setAlignStats(null);
+    setAlignError(null);
   };
 
   // ── Feedback ───────────────────────────────────────────────
@@ -680,6 +966,14 @@ export default function App() {
       comparison:  { model_id: compareResult.model_id, name: compareResult.name,
                      score: compareResult.score, n_vertices: compareResult.n_vertices,
                      n_faces: compareResult.n_faces, mesh_url: compareResult.mesh_url },
+      alignment: alignStats ? {
+        rms_initial: alignStats.rms_initial,
+        rms_pca:     alignStats.rms_pca,
+        rms_final:   alignStats.rms_final,
+        iterations:  alignStats.iterations,
+        target_cached: alignStats.target_cached,
+      } : null,
+      camera_sync: cameraSync,
       search_context: {
         embedder_requested: embedder, embedder_used: embedderUsed, k: resultCount,
         all_results: results.map((r, i) => ({
@@ -700,6 +994,12 @@ export default function App() {
     }
   };
 
+  // Legend visible only when a feature view is active and toggled on.
+  const showLegend = legendOpen && (
+    (viewMode === "features" && !comparing) ||
+    (comparing && compareMode === "features")
+  );
+
   // ── Render ─────────────────────────────────────────────────
   return (
     <>
@@ -710,10 +1010,28 @@ export default function App() {
         <header className="header">
           <div className="header-logo">⬡ CADFind</div>
           {comparing && <div className="compare-badge">⇄ Compare mode</div>}
-          {viewMode === "features" && (
+          {(!comparing && viewMode === "features") && (
             <div className="compare-badge" style={{ background:"rgba(240,155,90,.15)",
               border:"1px solid rgba(240,155,90,.35)", color:"var(--accent2)" }}>
               ◈ Feature map
+            </div>
+          )}
+          {(comparing && compareMode === "features") && (
+            <div className="compare-badge" style={{ background:"rgba(240,155,90,.15)",
+              border:"1px solid rgba(240,155,90,.35)", color:"var(--accent2)" }}>
+              ◈ Feature comparison
+            </div>
+          )}
+          {alignMatrix && (
+            <div className="compare-badge" style={{ background:"rgba(96,165,250,.15)",
+              border:"1px solid rgba(96,165,250,.35)", color:"var(--blue)" }}>
+              ⊕ Aligned
+            </div>
+          )}
+          {comparing && cameraSync && (
+            <div className="compare-badge" style={{ background:"rgba(96,165,250,.15)",
+              border:"1px solid rgba(96,165,250,.35)", color:"var(--blue)" }}>
+              ⇄ Sync
             </div>
           )}
           <div className="header-sep" />
@@ -734,7 +1052,6 @@ export default function App() {
 
         {/* ── Left panel ── */}
         <aside className="panel">
-          {/* Drop zone */}
           <div
             className={`drop-zone${isDragOver ? " drag-over" : ""}`}
             onDragOver={e => { e.preventDefault(); setIsDragOver(true); }}
@@ -768,8 +1085,6 @@ export default function App() {
               </div>
             )}
           </div>
-
-          {/* Controls */}
           <div className="controls">
             <div className="control-row">
               <span className="control-label">Embedder</span>
@@ -788,8 +1103,6 @@ export default function App() {
               {searching ? <><span className="spinner" />&nbsp;Searching…</> : "Search"}
             </button>
           </div>
-
-          {/* Results list */}
           <div className="results-panel">
             {results.length > 0 && (
               <div className="results-header">
@@ -817,10 +1130,9 @@ export default function App() {
         {/* ── Main canvas area ── */}
         <main className="canvas-area">
 
-          {/* ── View-mode tab bar ── */}
+          {/* ── Top tab bar (non-compare mode) ── */}
           {!comparing && (
             <div className="view-tab-bar">
-              {/* Mode toggle */}
               <button
                 className={`view-tab-btn${viewMode === "model" ? " active" : ""}`}
                 onClick={() => setViewMode("model")}
@@ -830,35 +1142,48 @@ export default function App() {
                 onClick={() => setViewMode("features")}
               >◈ Feature Map</button>
 
-              {/* Feature controls (only visible in features mode) */}
               {viewMode === "features" && (
                 <>
                   <div className="tab-divider" />
-                  {/* Channel selector */}
-                  {FEATURE_CHANNELS.map(ch => (
-                    <button key={ch}
-                      className={`feat-ch-btn${featChannel === ch ? " active" : ""}`}
-                      title={CHANNEL_LABELS[ch]}
-                      onClick={() => setFeatChannel(ch)}
-                    >{ch}</button>
-                  ))}
-                  <div className="tab-divider" />
-                  {/* Resolution selector */}
-                  <span style={{ fontSize:9, color:"var(--muted)", fontFamily:"var(--mono)" }}>
-                    res:
-                  </span>
-                  {FEAT_RES_OPTIONS.map(r => (
-                    <button key={r}
-                      className={`feat-res-btn${featResolution === r ? " active" : ""}`}
-                      onClick={() => setFeatResolution(r)}
-                    >{r}</button>
-                  ))}
+                  <FeatureControls
+                    channel={featChannel} setChannel={setFeatChannel}
+                    resolution={featResolution} setResolution={setFeatResolution}
+                    helpOpen={legendOpen} setHelpOpen={setLegendOpen}
+                  />
                 </>
               )}
             </div>
           )}
 
-          {/* ── Feature-map view ── */}
+          {/* ── Compare-mode sub-tab bar ── */}
+          {comparing && (
+            <div className="compare-sub-bar">
+              <button
+                className={`view-tab-btn${compareMode === "mesh" ? " active" : ""}`}
+                onClick={() => setCompareMode("mesh")}
+              >Meshes</button>
+              <button
+                className={`view-tab-btn${compareMode === "features" ? " active" : ""}`}
+                onClick={() => setCompareMode("features")}
+              >◈ Feature Maps</button>
+
+              {compareMode === "features" && (
+                <>
+                  <div className="tab-divider" />
+                  <FeatureControls
+                    channel={featChannel} setChannel={setFeatChannel}
+                    resolution={featResolution} setResolution={setFeatResolution}
+                    helpOpen={legendOpen} setHelpOpen={setLegendOpen}
+                  />
+                </>
+              )}
+            </div>
+          )}
+
+          {/* ── Legend (only when toggled in a feature view) ── */}
+          {showLegend && <FeatureLegend />}
+
+          {/* ── Standalone Feature-map view ── */}
           {viewMode === "features" && !comparing && (
             <FeatureMapView
               data={featureData}
@@ -868,18 +1193,14 @@ export default function App() {
             />
           )}
 
-          {/* ── Model view (default) ── */}
-          {(viewMode === "model" || comparing) && (
+          {/* ── Standalone Model view (no compare) ── */}
+          {!comparing && viewMode === "model" && (
             <>
-              {/* Progress bar while loading remote mesh */}
-              {mainLoading && !comparing && (
+              {mainLoading && (
                 <div style={{ position:"absolute", bottom:0, left:0, height:2,
                   width:"60%", background:"var(--accent)", zIndex:100 }} />
               )}
-
-              {comparing ? (
-                <SplitViewer queryGeom={queryGeom} compareResult={compareResult} />
-              ) : mainGeom ? (
+              {mainGeom ? (
                 <ErrorBoundary>
                   <Canvas camera={{ position:[0,0,3], fov:50 }} gl={{ antialias:true }} shadows
                     style={{ width:"100%", flex:1 }}>
@@ -904,9 +1225,7 @@ export default function App() {
                   </div>
                 </div>
               )}
-
-              {/* Overlay badges — single model view only */}
-              {!comparing && selected && (
+              {selected && (
                 <div className="canvas-overlay">
                   <div className="canvas-badge"><span>ABC-{selected.model_id}</span></div>
                   <div className="canvas-badge">score <span>{selected.score.toFixed(4)}</span></div>
@@ -914,33 +1233,94 @@ export default function App() {
                   <div className="canvas-badge" style={{ fontSize:9 }}>drag · scroll to zoom</div>
                 </div>
               )}
+            </>
+          )}
 
-              {/* Feedback bar — compare mode only */}
-              {comparing && (
-                <div className="feedback-bar">
-                  <textarea
-                    className="feedback-textarea"
-                    placeholder="Add a comparison note…"
-                    value={comment}
-                    onChange={e => setComment(e.target.value)}
-                    rows={2}
-                  />
-                  <div className="feedback-actions">
-                    <button className="save-btn" onClick={saveFeedback}
-                      disabled={saving || !queryFile || !compareResult}>
-                      {saving ? "Saving…" : "💾 Save feedback"}
-                    </button>
-                    <button className="clear-compare-btn" onClick={clearCompare}>
-                      ✕ Exit compare
-                    </button>
-                    {saveMsg && (
-                      <div className={saveMsg.ok ? "feedback-saved" : "feedback-error"}>
-                        {saveMsg.ok ? "✓ " : "✗ "}{saveMsg.text}
-                      </div>
-                    )}
-                  </div>
-                </div>
+          {/* ── Compare views (mesh | features) + bottom controls ── */}
+          {comparing && (
+            <>
+              {compareMode === "mesh" ? (
+                <SplitMeshViewer
+                  queryGeom={queryGeom}
+                  compareResult={compareResult}
+                  alignMatrix={alignMatrix}
+                  sync={syncProps}
+                />
+              ) : (
+                <SplitFeatureViewer
+                  queryData={featureData}
+                  queryFile={queryFile}
+                  compareData={featureDataB}
+                  compareResult={compareResult}
+                  channel={featChannel}
+                  loading={{ query: featLoading, compare: featLoadingB }}
+                  alignMatrix={alignMatrix}
+                  sync={syncProps}
+                />
               )}
+
+              <div className="feedback-bar">
+                <div className="align-group">
+                  <div className="align-row">
+                    <button className="align-btn" onClick={runAlign}
+                      disabled={!queryFile || aligning}>
+                      {aligning ? <><span className="spinner" />&nbsp;Aligning…</> : "⊕ Align"}
+                    </button>
+                    {alignMatrix && (
+                      <button className="align-btn reset" onClick={resetAlign}>
+                        Reset
+                      </button>
+                    )}
+                    {/*
+                      ⇄ Sync cameras — when on, rotating/zooming/panning
+                      either viewer updates both in lockstep. Default ON
+                      because side-by-side comparison is the main reason
+                      to be in compare mode at all.
+                    */}
+                    <label className={`align-check${cameraSync ? " on" : ""}`}
+                      title="Synchronise camera movement between the two viewers — rotating, zooming or panning either side updates both in lockstep.">
+                      <input type="checkbox"
+                        checked={cameraSync}
+                        onChange={e => setCameraSync(e.target.checked)} />
+                      ⇄ Sync cameras
+                    </label>
+                  </div>
+                  {alignStats && (
+                    <div className="align-stats">
+                      RMS: <b>{fmtNum(alignStats.rms_initial)}</b>
+                      &nbsp;→ PCA <b>{fmtNum(alignStats.rms_pca)}</b>
+                      &nbsp;→ ICP <span className="rms-final">{fmtNum(alignStats.rms_final)}</span>
+                      &nbsp;· <b>{alignStats.iterations}</b> iters
+                      {alignStats.target_cached ? <> · <b>cached</b></> : null}
+                    </div>
+                  )}
+                  {alignError && (
+                    <div className="feedback-error">✗ {alignError}</div>
+                  )}
+                </div>
+
+                <textarea
+                  className="feedback-textarea"
+                  placeholder="Add a comparison note…"
+                  value={comment}
+                  onChange={e => setComment(e.target.value)}
+                  rows={2}
+                />
+                <div className="feedback-actions">
+                  <button className="save-btn" onClick={saveFeedback}
+                    disabled={saving || !queryFile || !compareResult}>
+                    {saving ? "Saving…" : "💾 Save feedback"}
+                  </button>
+                  <button className="clear-compare-btn" onClick={clearCompare}>
+                    ✕ Exit compare
+                  </button>
+                  {saveMsg && (
+                    <div className={saveMsg.ok ? "feedback-saved" : "feedback-error"}>
+                      {saveMsg.ok ? "✓ " : "✗ "}{saveMsg.text}
+                    </div>
+                  )}
+                </div>
+              </div>
             </>
           )}
 

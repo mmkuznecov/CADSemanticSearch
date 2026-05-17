@@ -3,25 +3,31 @@ api/main.py
 ─────────────────────────────────────────────────────────────
 FastAPI backend for CAD search.
 
-Endpoints:
-  POST /search/upload        Upload mesh -> get top-k results
-  GET  /model/{id}           Get model metadata
-  GET  /model/{id}/mesh      Serve processed mesh file
-  GET  /health               System status + index stats
-  POST /features/voxelize    Per-voxel Yarotsky feature data (for 3-D viz)
-  POST /feedback             Save comparison feedback entry
-  GET  /feedback             List saved feedback entries
+Endpoints
+─────────
+  POST /search/upload            Upload mesh -> get top-k results
+  GET  /model/{id}               Get model metadata
+  GET  /model/{id}/mesh          Serve processed mesh file
+  GET  /health                   System status + index stats
+  POST /features/voxelize        Per-voxel Yarotsky feature data (upload)
+  POST /features/voxelize_by_id  Same, but by catalogue id  ← NEW
+  POST /align                    Rigid mesh-to-mesh alignment       ← NEW
+  POST /feedback                 Save comparison feedback entry
+  GET  /feedback                 List saved feedback entries
 
-Normalisation note
-──────────────────
+Normalisation
+─────────────
 /search/upload  uses _normalize_mesh  (sphere norm, max ||v|| = 1)
                 consistent scale for cosine-similarity FAISS search.
 
-/features/voxelize  does NOT normalise here; compute_voxel_features_viz
-                    applies _normalize_for_voxels (bbox norm) internally,
-                    which fills the voxel grid to +-0.9 in the longest axis.
-                    This prevents the sparse-grid issue with flat / elongated
-                    parts that unit-sphere norm produces.
+/features/voxelize[_by_id]
+                does NOT normalise here; compute_voxel_features_viz
+                applies _normalize_for_voxels (bbox norm) internally.
+
+/align          uses _normalize_for_display, which mirrors the React UI's
+                geo.center() + geo.scale(1.8/maxDim) on BOTH meshes — this
+                way the 4×4 matrix returned can be applied directly to
+                the client geometry without further coord-frame fixups.
 """
 
 from __future__ import annotations
@@ -56,6 +62,11 @@ from embedders.physics import (  # noqa: F401 – registers on import
     compute_voxel_features_viz,
 )
 from embedders.hunyuan3d import Hunyuan3DEmbedder  # noqa: F401
+from embedders.registration import (  # ← NEW
+    align_meshes,
+    load_points_by_id,
+    normalize_for_display,
+)
 from indexer.faiss_index import CADIndex
 
 log = logging.getLogger(__name__)
@@ -71,6 +82,11 @@ DB_PATH = Path(os.getenv("DB_PATH", "data/catalogue.db"))
 DEFAULT_K = int(os.getenv("DEFAULT_K", "20"))
 USE_HUNYUAN = os.getenv("USE_HUNYUAN", "0") == "1"
 
+# Pre-computed point clouds for /align (built by scripts/build_pointclouds.py).
+# If this directory exists and contains {shard}/{model_id}.npy, /align will
+# load target points from it; otherwise it falls back to live sampling.
+POINTCLOUDS_DIR = Path(os.getenv("POINTCLOUDS_DIR", "data/processed/pointclouds"))
+
 FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/feedback"))
 
 # ─────────────────────────────────────────────────────────────
@@ -79,7 +95,7 @@ FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/feedback"))
 
 app = FastAPI(
     title="CAD Semantic Search",
-    version="0.3.0",
+    version="0.4.0",
     description="Upload a mesh -> find similar CAD models in ABC dataset",
 )
 app.add_middleware(
@@ -170,11 +186,7 @@ def _load_uploaded_mesh(data: bytes, filename: str) -> trimesh.Trimesh:
 def _normalize_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     """
     Sphere normalisation: centre on vertex centroid, scale to unit sphere
-    (max ||v|| = 1).  Used for FAISS search so cosine similarities are
-    comparable across all uploaded meshes.
-
-    NOT used for voxel visualisation — see compute_voxel_features_viz,
-    which applies _normalize_for_voxels (bbox norm) internally.
+    (max ||v|| = 1).  Used for FAISS search.
     """
     m = mesh.copy()
     m.vertices -= m.centroid
@@ -184,6 +196,40 @@ def _normalize_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return m
 
 
+def _normalize_for_display(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Compat shim: forwards to embedders.registration.normalize_for_display.
+
+    The canonical implementation lives in registration.py so the API,
+    the build_pointclouds script, and the alignment module all use
+    exactly the same display frame.
+    """
+    return normalize_for_display(mesh)
+
+
+def _load_target_mesh_by_id(model_id: str) -> trimesh.Trimesh:
+    """Look up a catalogue model_id and return its parsed mesh."""
+    import sqlite3
+
+    conn = sqlite3.connect(str(DB_PATH))
+    row = conn.execute(
+        "SELECT mesh_path FROM models WHERE model_id=?",
+        (model_id,),
+    ).fetchone()
+    conn.close()
+    if not row or not row[0]:
+        raise HTTPException(404, f"No mesh for model '{model_id}'")
+    full_path = PROCESSED_DIR / row[0]
+    if not full_path.exists():
+        raise HTTPException(404, f"Mesh file not found on disk: {full_path}")
+    try:
+        mesh = trimesh.load(str(full_path), force="mesh")
+        if isinstance(mesh, trimesh.Scene):
+            mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
+        return mesh
+    except Exception as e:
+        raise HTTPException(500, f"Could not parse target mesh: {e}")
+
+
 # ─────────────────────────────────────────────────────────────
 # Routes
 # ─────────────────────────────────────────────────────────────
@@ -191,10 +237,22 @@ def _normalize_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
 
 @app.get("/health")
 async def health():
+    # Count cached point clouds (cheap dir scan)
+    pc_cached = 0
+    if POINTCLOUDS_DIR.exists():
+        try:
+            pc_cached = sum(1 for _ in POINTCLOUDS_DIR.rglob("*.npy"))
+        except Exception:
+            pc_cached = 0
     return {
         "status": "ok",
         "embedders": list(_embedders.keys()),
         "indices": _index.stats() if _index else {},
+        "pointclouds": {
+            "dir": str(POINTCLOUDS_DIR),
+            "exists": POINTCLOUDS_DIR.exists(),
+            "n_cached": pc_cached,
+        },
     }
 
 
@@ -213,7 +271,7 @@ async def search_upload(
     except Exception as e:
         raise HTTPException(422, f"Could not parse mesh: {e}")
 
-    mesh = _normalize_mesh(mesh)  # sphere norm for search
+    mesh = _normalize_mesh(mesh)
 
     if embedder == "fused":
         queries = {}
@@ -317,22 +375,7 @@ async def voxelize_mesh(
     file: UploadFile = File(...),
     resolution: int = Form(16),
 ):
-    """
-    Compute per-voxel Yarotsky features for interactive 3-D visualisation.
-
-    Returns JSON with occupied voxel positions and seven feature channels
-    (SA, EV0, EV1, EV2, VAD, EAD, VE) ready for Three.js InstancedMesh.
-
-    Normalisation is handled inside compute_voxel_features_viz:
-      - Bbox norm (margin=0.9): fills the grid to +-0.9 in the longest axis.
-      - For a 16^3 grid this gives 4–15x more occupied voxels than sphere norm
-        for non-spherical parts, and a visually accurate shape impression.
-
-    Parameters
-    ----------
-    file       : mesh file (STL / OBJ / PLY)
-    resolution : grid size per axis, clamped to [4, 32] (default: 16)
-    """
+    """Per-voxel Yarotsky features for an uploaded mesh."""
     resolution = max(4, min(32, int(resolution)))
 
     data = await file.read()
@@ -340,8 +383,6 @@ async def voxelize_mesh(
         raise HTTPException(400, "Empty file")
 
     try:
-        # Load raw mesh — DO NOT normalise here.
-        # compute_voxel_features_viz applies bbox norm internally.
         mesh = _load_uploaded_mesh(data, file.filename)
     except Exception as e:
         raise HTTPException(422, f"Could not parse mesh: {e}")
@@ -352,6 +393,133 @@ async def voxelize_mesh(
         log.warning(f"Voxelisation failed: {e}")
         raise HTTPException(500, f"Voxelisation failed: {e}")
 
+    return JSONResponse(content=result)
+
+
+@app.post("/features/voxelize_by_id")
+async def voxelize_by_id(
+    model_id: str = Form(...),
+    resolution: int = Form(16),
+):
+    """
+    Same as `/features/voxelize` but for a catalogue mesh.
+    Used by the side-by-side voxel feature comparison view so the
+    comparison mesh doesn't need to be re-uploaded by the client.
+    """
+    resolution = max(4, min(32, int(resolution)))
+    mesh = _load_target_mesh_by_id(model_id)
+    try:
+        result = compute_voxel_features_viz(mesh, resolution)
+    except Exception as e:
+        log.warning(f"Voxelisation by id failed: {e}")
+        raise HTTPException(500, f"Voxelisation failed: {e}")
+    result["model_id"] = model_id
+    return JSONResponse(content=result)
+
+
+# ─────────────────────────────────────────────────────────────
+# Mesh alignment
+# ─────────────────────────────────────────────────────────────
+
+
+@app.post("/align")
+async def align_endpoint(
+    source_file: UploadFile = File(...),
+    target_model_id: str = Form(...),
+    rotation_only: bool = Form(False),
+    n_points: int = Form(4096),
+    trimmed_ratio: float = Form(0.8),
+):
+    """
+    Find the rigid transform aligning the uploaded `source_file` onto the
+    catalogue mesh `target_model_id`.
+
+    Operates in the **client display frame** (mesh-centered, max-bbox-dim
+    scaled to 1.8) so the returned matrix can be applied directly to the
+    React `BufferGeometry` after its existing `.center()` + `.scale()`.
+
+    Pipeline (see embedders/registration.py):
+      1. Sample 16384 surface points per mesh, FPS-subsample to n_points.
+      2. PCA coarse: try 4 axis-flip candidates (det=+1), pick lowest RMS.
+      3. Trimmed ICP (default keep-ratio 0.8) refines the body alignment
+         while ignoring asymmetric attachments.
+
+    Form fields
+    ───────────
+    source_file       : uploaded mesh (STL / OBJ / PLY)
+    target_model_id   : catalogue id of the comparison mesh
+    rotation_only     : true → suppress translation. Used by the
+                        "Align rotation" checkbox: re-orient the source
+                        without moving it across the canvas.
+    n_points          : surface samples per mesh after FPS subsampling.
+    trimmed_ratio     : ICP correspondence keep ratio. Defaults to 0.8 —
+                        lower values are more robust to asymmetric
+                        attachments but can converge to wrong local
+                        minima on strong partial overlap.
+
+    Returns
+    ───────
+    JSON
+        matrix         : list[16] row-major 4x4 source→target transform
+        rms_initial    : NN RMS before alignment
+        rms_pca        : NN RMS after PCA coarse step
+        rms_final      : NN RMS after ICP refinement
+        pca_signs      : (s0, s1, s2) eigenvector signs of chosen candidate
+        iterations     : ICP iteration count
+        n_points       : actual samples per mesh used
+        fpsample_used  : whether fpsample-accelerated FPS was used
+        target_cached  : whether pre-computed target points were used
+        source_cached  : always false (source is always uploaded fresh)
+    """
+    data = await source_file.read()
+    if not data:
+        raise HTTPException(400, "Empty source file")
+    try:
+        source = _load_uploaded_mesh(data, source_file.filename)
+    except Exception as e:
+        raise HTTPException(422, f"Could not parse source mesh: {e}")
+
+    # Normalise source to display frame
+    source_disp = _normalize_for_display(source)
+
+    # ── Try precomputed target points first ─────────────────
+    target_points = load_points_by_id(target_model_id, POINTCLOUDS_DIR)
+
+    try:
+        if target_points is not None:
+            # Cache hit: skip target mesh load + sampling entirely.
+            # target_points are already in the display frame (written by
+            # build_pointclouds.py using the same normalize_for_display).
+            result = align_meshes(
+                source_disp,
+                target=None,
+                target_points=target_points,
+                n_points=int(n_points),
+                trimmed_ratio=float(trimmed_ratio),
+                rotation_only=bool(rotation_only),
+            )
+        else:
+            # Cache miss: live-sample the target.
+            target = _load_target_mesh_by_id(target_model_id)
+            target_disp = _normalize_for_display(target)
+            result = align_meshes(
+                source_disp,
+                target_disp,
+                n_points=int(n_points),
+                trimmed_ratio=float(trimmed_ratio),
+                rotation_only=bool(rotation_only),
+            )
+    except Exception as e:
+        log.warning(f"Alignment failed: {e}")
+        raise HTTPException(500, f"Alignment failed: {e}")
+
+    log.info(
+        f"Align {source_file.filename} → {target_model_id}: "
+        f"RMS {result['rms_initial']:.3f} → {result['rms_pca']:.3f} → "
+        f"{result['rms_final']:.4f}  ({result['iterations']} iters, "
+        f"rot_only={rotation_only}, "
+        f"target_cached={result.get('target_cached', False)})"
+    )
     return JSONResponse(content=result)
 
 
