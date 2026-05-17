@@ -1,7 +1,9 @@
 """
-dataset/processor.py  — optimised rewrite
+dataset/processor.py
 ─────────────────────────────────────────────────────────────
-Improvements over v1:
+Extract ABC dataset archives, normalize meshes, write SQLite catalogue.
+
+Key design choices (unchanged from v1):
   1. SQLite WAL mode + per-archive transactions (no per-row commits)
   2. Processed-ID cache in memory (no per-file SELECT)
   3. Buffered log writes with executemany (errors only on hot path)
@@ -11,18 +13,21 @@ Improvements over v1:
   7. Single-pass mesh property evaluation (no double access)
   8. Sharded mesh output directories (2-char prefix)
   9. executemany for feature path updates
- 10. tqdm progress bars
+
+Refactored: mesh parsing + normalisation now go through common.mesh_io
+and common.normalize.unit_sphere instead of inline trimesh.load + manual
+centroid/scale code.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import multiprocessing as mp
 import os
 import re
 import sqlite3
+import sys
 import tarfile
 import time
 import zipfile
@@ -31,14 +36,15 @@ from pathlib import Path
 from typing import Iterator
 
 import numpy as np
-import trimesh
+from tqdm import tqdm
+
+# Ensure project root is importable when running this module directly.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from common.mesh_io import load_mesh_from_buffer
+from common.normalize import unit_sphere
 
 log = logging.getLogger(__name__)
-
-try:
-    from tqdm import tqdm
-except ImportError:
-    tqdm = None  # type: ignore
 
 
 # ─────────────────────────────────────────────────────────────
@@ -61,7 +67,7 @@ class ModelRecord:
 
 
 # ─────────────────────────────────────────────────────────────
-# Archive extraction  (improvement 5: in-memory .7z)
+# Archive extraction (in-memory .7z, no disk thrash)
 # ─────────────────────────────────────────────────────────────
 
 
@@ -93,11 +99,7 @@ def iter_archive_members(archive_path: Path) -> Iterator[tuple[str, bytes]]:
                 yield name, zf.read(name)
 
     elif suffix == ".7z":
-        try:
-            import py7zr
-        except ImportError:
-            log.error("py7zr not installed: pip install py7zr")
-            return
+        import py7zr
 
         factory = _make_mem_factory()
         with py7zr.SevenZipFile(archive_path, mode="r") as zf:
@@ -119,7 +121,7 @@ def iter_archive_members(archive_path: Path) -> Iterator[tuple[str, bytes]]:
 
 
 # ─────────────────────────────────────────────────────────────
-# SQLite catalogue  (improvements 1, 2, 3, 9)
+# SQLite catalogue
 # ─────────────────────────────────────────────────────────────
 
 SCHEMA = """
@@ -152,13 +154,13 @@ class Catalogue:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
-        # improvement 1: WAL mode + relaxed sync for bulk ingestion
+        # WAL mode + relaxed sync for bulk ingestion
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.execute("PRAGMA temp_store=MEMORY;")
         self.conn.execute("PRAGMA cache_size=-50000;")  # ~50 MB page cache
 
-        # improvement 2: load all processed IDs once at startup
+        # load all processed IDs once at startup
         self._processed: set[str] = self._load_processed_ids()
 
     def _load_processed_ids(self) -> set[str]:
@@ -187,7 +189,6 @@ class Catalogue:
             updates,
         )
 
-    # improvement 3: buffer errors, flush with executemany
     def flush_log(self, events: list[tuple[str, str, str, str]]):
         """Write buffered log events in one shot."""
         if events:
@@ -208,8 +209,7 @@ class Catalogue:
 
 
 # ─────────────────────────────────────────────────────────────
-# Mesh work  (improvements 6, 7, 8)
-# runs in worker processes — must be a top-level function
+# Mesh worker (top-level so multiprocessing can pickle it)
 # ─────────────────────────────────────────────────────────────
 
 
@@ -217,38 +217,20 @@ def _mesh_task(args: tuple) -> dict | None:
     """
     Pure function: parse + normalise + export one OBJ.
     Returns a dict (not a dataclass) so it crosses process boundaries cleanly.
-    Called in worker processes.
     """
     model_id, data, normalize, processed_dir_str, save_format = args
     processed_dir = Path(processed_dir_str)
 
-    # improvement 6: BytesIO avoids full decode + string allocation
-    try:
-        mesh = trimesh.load(
-            io.BytesIO(data), file_type="obj", force="mesh", process=False
-        )
-    except Exception as e:
-        log.debug(f"{model_id} OBJ load error: {e}")
+    # In-memory parse via common.mesh_io — handles Scene flattening and
+    # empty-mesh rejection so we don't have to.
+    mesh = load_mesh_from_buffer(data, file_type="obj")
+    if mesh is None:
         return None
 
-    if isinstance(mesh, trimesh.Scene):
-        try:
-            mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
-        except Exception:
-            return None
-
-    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
-        return None
-
-    # normalise
     if normalize:
-        mesh = mesh.copy()
-        mesh.vertices -= mesh.centroid
-        scale = np.max(np.linalg.norm(mesh.vertices, axis=1))
-        if scale > 0:
-            mesh.vertices /= scale
+        mesh = unit_sphere(mesh)
 
-    # improvement 7: evaluate each property exactly once
+    # Evaluate each property exactly once
     is_watertight = bool(mesh.is_watertight)
     surface_area = float(mesh.area)
     volume = float(mesh.volume) if is_watertight else 0.0
@@ -256,7 +238,7 @@ def _mesh_task(args: tuple) -> dict | None:
     n_vertices = len(mesh.vertices)
     n_faces = len(mesh.faces)
 
-    # improvement 8: sharded output directory (avoids huge flat dirs)
+    # Sharded output directory (avoids huge flat dirs)
     shard = model_id[:2]
     out_dir = processed_dir / "meshes" / shard
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -333,7 +315,7 @@ class DatasetProcessor:
             json.dump(feat, f, default=str)
         return str(out_path.relative_to(self.processed_dir))
 
-    # ── OBJ chunk (improvement 4: multiprocessing) ────────────
+    # ── OBJ chunk (multiprocessing) ───────────────────────────
 
     def _process_obj_chunk(self, archive_path: Path) -> int:
         """
@@ -369,34 +351,28 @@ class DatasetProcessor:
 
         log.info(f"  [obj] {len(tasks)} models to process with {self.workers} workers")
 
-        # improvement 4: process pool for CPU-bound mesh work
         ok_count = 0
         log_events: list[tuple[str, str, str, str]] = []
 
-        pbar = None
-        if tqdm:
-            pbar = tqdm(
-                total=len(tasks), desc=f"    {archive_path.name[:30]}", unit="mesh"
-            )
+        pbar = tqdm(total=len(tasks), desc=f"    {archive_path.name[:30]}", unit="mesh")
 
-        # improvement 1: one transaction for the whole archive
-        with self.db.conn:
-            with mp.Pool(processes=self.workers) as pool:
-                for result in pool.imap_unordered(_mesh_task, tasks, chunksize=8):
-                    if result is not None:
-                        self.db.upsert(ModelRecord(**result))
-                        log_events.append((result["model_id"], "obj", "ok", ""))
-                        ok_count += 1
-                    else:
-                        # model_id not easily recoverable here, log at archive level
-                        log_events.append(("unknown", "obj", "error", "parse failed"))
-                    if pbar:
+        # one transaction for the whole archive
+        try:
+            with self.db.conn:
+                with mp.Pool(processes=self.workers) as pool:
+                    for result in pool.imap_unordered(_mesh_task, tasks, chunksize=8):
+                        if result is not None:
+                            self.db.upsert(ModelRecord(**result))
+                            log_events.append((result["model_id"], "obj", "ok", ""))
+                            ok_count += 1
+                        else:
+                            log_events.append(
+                                ("unknown", "obj", "error", "parse failed")
+                            )
                         pbar.update(1)
 
-            # improvement 3: flush all log rows in one executemany
-            self.db.flush_log(log_events)
-
-        if pbar:
+                self.db.flush_log(log_events)
+        finally:
             pbar.close()
 
         elapsed = time.perf_counter() - t0
@@ -416,40 +392,32 @@ class DatasetProcessor:
         feat_updates: list[tuple[str, str]] = []  # (feat_rel, model_id)
         processed = 0
 
-        pbar = None
-        if tqdm:
-            # count members first for accurate bar (cheap)
-            members = list(iter_archive_members(archive_path))
-            pbar = tqdm(
-                total=len(members), desc=f"    {archive_path.name[:30]}", unit="feat"
-            )
-        else:
-            members = iter_archive_members(archive_path)
+        # count members first for accurate bar (cheap)
+        members = list(iter_archive_members(archive_path))
+        pbar = tqdm(
+            total=len(members), desc=f"    {archive_path.name[:30]}", unit="feat"
+        )
 
-        # improvement 1: single transaction per archive
-        with self.db.conn:
-            for member_name, data in members:
-                if not member_name.endswith((".yml", ".yaml")):
-                    if pbar:
+        # single transaction per archive
+        try:
+            with self.db.conn:
+                for member_name, data in members:
+                    if not member_name.endswith((".yml", ".yaml")):
                         pbar.update(1)
-                    continue
-                model_id = self._model_id(member_name)
-                if not model_id:
-                    if pbar:
+                        continue
+                    model_id = self._model_id(member_name)
+                    if not model_id:
                         pbar.update(1)
-                    continue
+                        continue
 
-                feat_rel = self._process_feat_bytes(model_id, data)
-                feat_updates.append((feat_rel, model_id))
-                processed += 1
-
-                if pbar:
+                    feat_rel = self._process_feat_bytes(model_id, data)
+                    feat_updates.append((feat_rel, model_id))
+                    processed += 1
                     pbar.update(1)
 
-            # improvement 9: batch update all feat paths in one call
-            self.db.update_feat_paths(feat_updates)
-
-        if pbar:
+                # batch update all feat paths in one call
+                self.db.update_feat_paths(feat_updates)
+        finally:
             pbar.close()
 
         elapsed = time.perf_counter() - t0
@@ -470,23 +438,13 @@ class DatasetProcessor:
             archives = sorted(fmt_dir.glob("*.zip")) + sorted(fmt_dir.glob("*.7z"))
             log.info(f"Format '{fmt}': {len(archives)} archives")
 
-            fmt_pbar = None
-            if tqdm:
-                fmt_pbar = tqdm(archives, desc=f"[{fmt}] archives", unit="arc")
-                arc_iter = fmt_pbar
-            else:
-                arc_iter = archives
-
-            for arc in arc_iter:
+            for arc in tqdm(archives, desc=f"[{fmt}] archives", unit="arc"):
                 if fmt == "obj":
                     self._process_obj_chunk(arc)
                 elif fmt == "feat":
                     self._process_feat_chunk(arc)
                 else:
                     log.warning(f"Unknown format '{fmt}', skipping {arc.name}")
-
-            if fmt_pbar:
-                fmt_pbar.close()
 
         elapsed = time.perf_counter() - t_start
         total = self.db.count()

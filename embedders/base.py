@@ -1,11 +1,11 @@
 """
-embedders/base.py + registry.py
+embedders/base.py
 ─────────────────────────────────────────────────────────────
-Unified embedder interface.  Every embedder takes a trimesh.Trimesh
+Unified embedder interface. Every embedder takes a trimesh.Trimesh
 and returns a 1-D numpy float32 vector.
 
-Embedder registry keeps track of all available implementations
-and exposes a combined/fused embedder.
+The registry tracks all available implementations and exposes a
+combined/fused embedder for multi-signal search.
 """
 
 from __future__ import annotations
@@ -93,10 +93,10 @@ class EmbedderRegistry:
 class FusedEmbedder(BaseEmbedder):
     """
     Concatenates embeddings from multiple child embedders.
-    Each child's output is L2-normalised before concatenation so that
-    embedders with different natural scales contribute equally.
 
-    Can optionally apply per-embedder weights.
+    Each child's output is L2-normalised before concatenation so that
+    embedders with different natural scales contribute equally. Can
+    optionally apply per-embedder weights.
     """
 
     name = "fused"

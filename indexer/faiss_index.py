@@ -20,20 +20,13 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
+import faiss
 import numpy as np
-import trimesh
+
+from common.mesh_io import load_mesh
 
 log = logging.getLogger(__name__)
-
-try:
-    import faiss
-
-    HAS_FAISS = True
-except ImportError:
-    HAS_FAISS = False
-    log.warning("faiss not found. Install: pip install faiss-cpu  or  faiss-gpu")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -81,8 +74,6 @@ class CADIndex:
         return self.index_dir / f"{name}_ids.json"
 
     def save(self, name: str):
-        if not HAS_FAISS:
-            return
         if name not in self._indices:
             return
         faiss.write_index(self._indices[name], str(self._index_path(name)))
@@ -91,8 +82,6 @@ class CADIndex:
         log.info(f"Saved index '{name}' ({len(self._id_maps[name])} vectors)")
 
     def load(self, name: str) -> bool:
-        if not HAS_FAISS:
-            return False
         p = self._index_path(name)
         mp = self._idmap_path(name)
         if not (p.exists() and mp.exists()):
@@ -105,8 +94,7 @@ class CADIndex:
 
     def load_all(self):
         for p in self.index_dir.glob("*.faiss"):
-            name = p.stem
-            self.load(name)
+            self.load(p.stem)
 
     # ── build ─────────────────────────────────────────────────
 
@@ -115,10 +103,6 @@ class CADIndex:
         Add embeddings to the named index.
         vectors: float32 (N, dim), will be L2-normalised in place.
         """
-        if not HAS_FAISS:
-            log.error("FAISS not available, cannot add vectors.")
-            return
-
         vecs = vectors.astype(np.float32).copy()
         faiss.normalize_L2(vecs)  # in-place L2 normalisation
 
@@ -140,11 +124,8 @@ class CADIndex:
         query_vec: np.ndarray,
         k: int = 20,
     ) -> list[SearchResult]:
-        """
-        Search an index by name.
-        Returns top-k SearchResult objects with DB metadata filled in.
-        """
-        if not HAS_FAISS or name not in self._indices:
+        """Search an index by name. Returns top-k SearchResult objects."""
+        if name not in self._indices:
             log.warning(f"Index '{name}' not available.")
             return []
 
@@ -177,11 +158,7 @@ class CADIndex:
         weights: per-embedder score weights (default: equal)
         Returns re-ranked top-k results.
         """
-        if not HAS_FAISS:
-            return []
-
         weights = weights or {name: 1.0 for name in queries}
-        # Collect candidates from all indices
         candidate_scores: dict[str, float] = {}
         fetch_k = k * 5  # over-fetch for re-ranking
 
@@ -195,7 +172,6 @@ class CADIndex:
                     candidate_scores.get(r.model_id, 0.0) + w * r.score
                 )
 
-        # Sort by fused score
         top_ids = sorted(candidate_scores, key=lambda x: -candidate_scores[x])[:k]
         score_map = {mid: candidate_scores[mid] for mid in top_ids}
         return self._enrich_from_db(top_ids, score_map)
@@ -266,18 +242,11 @@ class IndexBuilder:
         self.db_path = Path(db_path)
         self.batch_size = batch_size
 
-    def _load_mesh(self, mesh_path: str) -> trimesh.Trimesh | None:
+    def _load_mesh(self, mesh_path: str):
         full = self.processed_dir / mesh_path
         if not full.exists():
             return None
-        try:
-            m = trimesh.load(str(full), force="mesh")
-            if isinstance(m, trimesh.Scene):
-                m = trimesh.util.concatenate(list(m.geometry.values()))
-            return m
-        except Exception as e:
-            log.warning(f"Could not load {full}: {e}")
-            return None
+        return load_mesh(full)
 
     def _iter_unembedded(self, embedder_name: str):
         """Yield (model_id, mesh_path) for models not yet embedded."""
@@ -287,7 +256,6 @@ class IndexBuilder:
         ).fetchall()
         conn.close()
 
-        # Check which are already in the index
         existing = set(self.index._id_maps.get(embedder_name, []))
         for model_id, mesh_path in rows:
             if model_id not in existing:

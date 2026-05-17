@@ -10,16 +10,18 @@ against each voxel it overlaps.
 Performance
 -----------
 Hot inner loops (per-(face, voxel) polygon clipping; per-edge voxel
-rasterisation) are JIT-compiled with Numba when available.  The pure-
-numpy fallback is kept for environments without numba.
+rasterisation) are JIT-compiled with Numba.
 
 Typical speedup on a 14k-mesh ABC dataset:
-    sequential pure-numpy        ~12-15 s / mesh
+    sequential pure-python       ~12-15 s / mesh
     sequential numba JIT         ~50-150 ms / mesh   (50-200x)
     8-worker joblib + numba JIT  ~6-20 ms / mesh     (600-2000x)
 
 The numba JIT cache is persisted to __pycache__, so joblib worker
 processes pay zero compile cost after the first run.
+
+To disable JIT for debugging, set `NUMBA_DISABLE_JIT=1` — `@njit` then
+becomes a no-op and the kernels run as plain Python.
 """
 
 from __future__ import annotations
@@ -28,7 +30,11 @@ import logging
 
 import numpy as np
 import trimesh
+from numba import njit
 from scipy.ndimage import label as ndimage_label
+
+from common.normalize import unit_bbox, unit_sphere
+from common.surface import sample_points, sample_points_with_normals
 
 from .base import BaseEmbedder, EmbedderRegistry
 
@@ -36,36 +42,8 @@ log = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────
-# Numba availability (optional accelerator)
+# Local helpers
 # ─────────────────────────────────────────────────────────────
-
-
-try:
-    from numba import njit
-
-    _HAS_NUMBA = True
-except ImportError:
-    _HAS_NUMBA = False
-
-    def njit(*args, **kwargs):  # type: ignore
-        """Identity decorator used when numba is unavailable."""
-        if len(args) == 1 and callable(args[0]):
-            return args[0]
-
-        def _wrap(fn):
-            return fn
-
-        return _wrap
-
-
-# ─────────────────────────────────────────────────────────────
-# General helpers
-# ─────────────────────────────────────────────────────────────
-
-
-def _sample_surface(mesh: trimesh.Trimesh, n: int = 4096) -> np.ndarray:
-    pts, _ = trimesh.sample.sample_surface(mesh, n)
-    return pts.astype(np.float32)
 
 
 def _safe_histogram(values: np.ndarray, bins: int, range_: tuple) -> np.ndarray:
@@ -74,25 +52,8 @@ def _safe_histogram(values: np.ndarray, bins: int, range_: tuple) -> np.ndarray:
     return (h / total).astype(np.float32) if total > 0 else np.zeros(bins, np.float32)
 
 
-def _normalize_for_voxels(
-    mesh: trimesh.Trimesh, margin: float = 0.9
-) -> trimesh.Trimesh:
-    """Bounding-box normalisation: longest bbox edge → ±margin in (-1, 1)³."""
-    m = mesh.copy()
-    verts = m.vertices.astype(np.float64)
-    vmin = verts.min(axis=0)
-    vmax = verts.max(axis=0)
-    center = (vmin + vmax) * 0.5
-    max_extent = float((vmax - vmin).max())
-    if max_extent > 1e-12:
-        m.vertices = (verts - center) * (2.0 * margin / max_extent)
-    else:
-        m.vertices = verts - center
-    return m
-
-
 # ─────────────────────────────────────────────────────────────
-# Minkowski Functionals (unchanged)
+# Minkowski Functionals
 # ─────────────────────────────────────────────────────────────
 
 
@@ -156,7 +117,7 @@ class MinkowskiFunctionalEmbedder(BaseEmbedder):
 
 
 # ─────────────────────────────────────────────────────────────
-# Shape Distributions, Spherical Harmonics, Global Geom (unchanged)
+# Shape Distributions, Spherical Harmonics, Global Geom
 # ─────────────────────────────────────────────────────────────
 
 
@@ -172,7 +133,7 @@ class ShapeDistributionEmbedder(BaseEmbedder):
         self.dim = 4 * n_bins
 
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
-        pts = _sample_surface(mesh, self.n_samples)
+        pts = sample_points(mesh, self.n_samples)
         centroid = pts.mean(axis=0)
         d1 = np.linalg.norm(pts - centroid, axis=1)
         idx_a = np.random.randint(0, len(pts), len(pts))
@@ -208,39 +169,30 @@ class SphericalHarmonicsEmbedder(BaseEmbedder):
 
     @staticmethod
     def _real_sph_harmonics_batch(normals: np.ndarray, l_max: int) -> np.ndarray:
-        try:
-            from scipy.special import sph_harm
+        from scipy.special import sph_harm
 
-            x, y, z = normals[:, 0], normals[:, 1], normals[:, 2]
-            r = np.sqrt(x**2 + y**2 + z**2) + 1e-10
-            theta = np.arccos(np.clip(z / r, -1, 1))
-            phi = np.arctan2(y, x)
-            cols = []
-            for l in range(l_max + 1):
-                for m in range(-l, l + 1):
-                    if m < 0:
-                        Y = (
-                            np.sqrt(2)
-                            * (-1) ** m
-                            * sph_harm(abs(m), l, phi, theta).imag.real
-                        )
-                    elif m == 0:
-                        Y = sph_harm(0, l, phi, theta).real
-                    else:
-                        Y = (
-                            np.sqrt(2)
-                            * (-1) ** m
-                            * sph_harm(m, l, phi, theta).real.real
-                        )
-                    cols.append(Y.real.astype(np.float32))
-            return np.column_stack(cols)
-        except ImportError:
-            return normals[:, : min(3, normals.shape[1])]
+        x, y, z = normals[:, 0], normals[:, 1], normals[:, 2]
+        r = np.sqrt(x**2 + y**2 + z**2) + 1e-10
+        theta = np.arccos(np.clip(z / r, -1, 1))
+        phi = np.arctan2(y, x)
+        cols = []
+        for l in range(l_max + 1):
+            for m in range(-l, l + 1):
+                if m < 0:
+                    Y = (
+                        np.sqrt(2)
+                        * (-1) ** m
+                        * sph_harm(abs(m), l, phi, theta).imag.real
+                    )
+                elif m == 0:
+                    Y = sph_harm(0, l, phi, theta).real
+                else:
+                    Y = np.sqrt(2) * (-1) ** m * sph_harm(m, l, phi, theta).real.real
+                cols.append(Y.real.astype(np.float32))
+        return np.column_stack(cols)
 
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
-        pts, face_idx = trimesh.sample.sample_surface(mesh, self.n_samples)
-        normals = mesh.face_normals[face_idx].astype(np.float32)
-        normals /= np.linalg.norm(normals, axis=1, keepdims=True) + 1e-10
+        _, normals = sample_points_with_normals(mesh, self.n_samples)
         Y = self._real_sph_harmonics_batch(normals, self.l_max)
         coeff = Y.mean(axis=0)
         return coeff.astype(np.float32)
@@ -298,7 +250,7 @@ _N_VOXEL_CH = len(VOXEL_CHANNEL_NAMES)
 
 
 # ─────────────────────────────────────────────────────────────
-# Numba JIT kernels  (~50-100x faster than the numpy fallback)
+# Numba JIT kernels  (~50-100x faster than pure-python equivalents)
 # ─────────────────────────────────────────────────────────────
 
 
@@ -656,189 +608,6 @@ def _rasterize_edges_jit(verts, e_verts, defects, res, ead):
 
 
 # ─────────────────────────────────────────────────────────────
-# Pure-numpy fallback (only used if numba is unavailable)
-# ─────────────────────────────────────────────────────────────
-
-
-def _clip_polygon_axis_np(
-    poly: np.ndarray, axis: int, value: float, keep_le: bool
-) -> np.ndarray:
-    n = len(poly)
-    if n == 0:
-        return poly
-    sign = 1.0 if keep_le else -1.0
-    d = sign * (poly[:, axis] - value)
-    out: list[np.ndarray] = []
-    for i in range(n):
-        j = (i + 1) % n
-        a, b = poly[i], poly[j]
-        da, db = d[i], d[j]
-        a_in = da <= 0.0
-        b_in = db <= 0.0
-        if a_in:
-            out.append(a)
-            if not b_in:
-                t = da / (da - db)
-                out.append(a + t * (b - a))
-        elif b_in:
-            t = da / (da - db)
-            out.append(a + t * (b - a))
-    if not out:
-        return np.empty((0, 3), dtype=np.float64)
-    return np.asarray(out, dtype=np.float64)
-
-
-def _clip_polygon_to_box_np(
-    poly: np.ndarray, lo: np.ndarray, hi: np.ndarray
-) -> np.ndarray:
-    for ax in range(3):
-        poly = _clip_polygon_axis_np(poly, ax, hi[ax], keep_le=True)
-        if len(poly) == 0:
-            return poly
-        poly = _clip_polygon_axis_np(poly, ax, lo[ax], keep_le=False)
-        if len(poly) == 0:
-            return poly
-    return poly
-
-
-def _polygon_features_np(poly: np.ndarray) -> tuple[float, np.ndarray, float]:
-    if len(poly) < 3:
-        return 0.0, np.zeros(6), 0.0
-    p0 = poly[0]
-    a = poly[2:] - p0
-    b = poly[1:-1] - p0
-    cross = np.cross(a, b)
-    lens = np.linalg.norm(cross, axis=1)
-    area = float(lens.sum() / 2.0)
-    qf = np.zeros(6)
-    mask = lens > 1e-15
-    if mask.any():
-        nv = cross[mask]
-        ln = lens[mask]
-        c = 0.5 / ln
-        qf[0] = float(np.dot(nv[:, 0] * nv[:, 0], c))
-        qf[1] = float(np.dot(nv[:, 1] * nv[:, 1], c))
-        qf[2] = float(np.dot(nv[:, 2] * nv[:, 2], c))
-        qf[3] = float(np.dot(nv[:, 0] * nv[:, 1], c))
-        qf[4] = float(np.dot(nv[:, 0] * nv[:, 2], c))
-        qf[5] = float(np.dot(nv[:, 1] * nv[:, 2], c))
-    ve = float(np.dot(cross.sum(axis=0), p0) / 6.0)
-    return area, qf, ve
-
-
-def _compute_face_voxels_np(
-    fv: np.ndarray, res: int, sa: np.ndarray, qf: np.ndarray, ve: np.ndarray
-) -> None:
-    """Pure-numpy fallback for the main feature loop."""
-    n_faces = fv.shape[0]
-    voxel_size = 2.0 / res
-    tri_min_idx = np.clip(
-        np.floor((fv.min(axis=1) + 1.0) / voxel_size).astype(np.int64), 0, res - 1
-    )
-    tri_max_idx = np.clip(
-        np.floor((fv.max(axis=1) + 1.0) / voxel_size).astype(np.int64), 0, res - 1
-    )
-    single_vox = np.all(tri_min_idx == tri_max_idx, axis=1)
-
-    if single_vox.any():
-        idx_sv = np.where(single_vox)[0]
-        tri_sv = fv[idx_sv]
-        vx_sv = tri_min_idx[idx_sv]
-        a_sv = tri_sv[:, 2] - tri_sv[:, 0]
-        b_sv = tri_sv[:, 1] - tri_sv[:, 0]
-        cross_sv = np.cross(a_sv, b_sv)
-        len_sv = np.linalg.norm(cross_sv, axis=1)
-        area_sv = len_sv / 2.0
-        ve_sv = np.einsum("ij,ij->i", cross_sv, tri_sv[:, 0]) / 6.0
-        valid = area_sv > 1e-15
-        if valid.any():
-            xs = vx_sv[valid, 0]
-            ys = vx_sv[valid, 1]
-            zs = vx_sv[valid, 2]
-            np.add.at(sa, (xs, ys, zs), area_sv[valid])
-            np.add.at(ve, (xs, ys, zs), ve_sv[valid])
-            cv = cross_sv[valid]
-            ln = len_sv[valid]
-            c_qf = 0.5 / ln
-            np.add.at(qf[..., 0], (xs, ys, zs), cv[:, 0] * cv[:, 0] * c_qf)
-            np.add.at(qf[..., 1], (xs, ys, zs), cv[:, 1] * cv[:, 1] * c_qf)
-            np.add.at(qf[..., 2], (xs, ys, zs), cv[:, 2] * cv[:, 2] * c_qf)
-            np.add.at(qf[..., 3], (xs, ys, zs), cv[:, 0] * cv[:, 1] * c_qf)
-            np.add.at(qf[..., 4], (xs, ys, zs), cv[:, 0] * cv[:, 2] * c_qf)
-            np.add.at(qf[..., 5], (xs, ys, zs), cv[:, 1] * cv[:, 2] * c_qf)
-
-    multi_idx = np.where(~single_vox)[0]
-    for fi in multi_idx:
-        tri = fv[fi]
-        lo_i = tri_min_idx[fi]
-        hi_i = tri_max_idx[fi]
-        for ix in range(lo_i[0], hi_i[0] + 1):
-            x_lo = -1.0 + ix * voxel_size
-            for iy in range(lo_i[1], hi_i[1] + 1):
-                y_lo = -1.0 + iy * voxel_size
-                for iz in range(lo_i[2], hi_i[2] + 1):
-                    z_lo = -1.0 + iz * voxel_size
-                    vx_lo = np.array([x_lo, y_lo, z_lo])
-                    vx_hi = vx_lo + voxel_size
-                    clipped = _clip_polygon_to_box_np(tri.copy(), vx_lo, vx_hi)
-                    if len(clipped) < 3:
-                        continue
-                    area, qf_c, ve_c = _polygon_features_np(clipped)
-                    if area <= 1e-15:
-                        continue
-                    sa[ix, iy, iz] += area
-                    qf[ix, iy, iz] += qf_c
-                    ve[ix, iy, iz] += ve_c
-
-
-def _rasterize_edges_np(
-    verts: np.ndarray,
-    e_verts: np.ndarray,
-    defects: np.ndarray,
-    res: int,
-    ead: np.ndarray,
-) -> None:
-    voxel_size = 2.0 / res
-    n_edges = e_verts.shape[0]
-    for ei in range(n_edges):
-        d = float(defects[ei])
-        if abs(d) < 1e-15:
-            continue
-        p_a = verts[e_verts[ei, 0]]
-        p_b = verts[e_verts[ei, 1]]
-        p0 = p_a + 1.0
-        p1 = p_b + 1.0
-        direction = p1 - p0
-        total_len = float(np.linalg.norm(direction))
-        if total_len < 1e-15:
-            continue
-        ts: set[float] = {0.0, 1.0}
-        for axis in range(3):
-            d_ax = direction[axis]
-            if abs(d_ax) < 1e-15:
-                continue
-            a = p0[axis]
-            b = p1[axis]
-            lo = min(a, b) / voxel_size
-            hi = max(a, b) / voxel_size
-            for k in range(int(np.floor(lo)), int(np.ceil(hi)) + 1):
-                t = (k * voxel_size - a) / d_ax
-                if 1e-12 < t < 1.0 - 1e-12:
-                    ts.add(float(t))
-        ts_sorted = sorted(ts)
-        for ta, tb in zip(ts_sorted[:-1], ts_sorted[1:]):
-            dt = tb - ta
-            if dt < 1e-12:
-                continue
-            mid = p0 + 0.5 * (ta + tb) * direction
-            ix = int(np.floor(mid[0] / voxel_size))
-            iy = int(np.floor(mid[1] / voxel_size))
-            iz = int(np.floor(mid[2] / voxel_size))
-            if 0 <= ix < res and 0 <= iy < res and 0 <= iz < res:
-                ead[ix, iy, iz] += d * dt * total_len
-
-
-# ─────────────────────────────────────────────────────────────
 # Signed dihedral defects (small, kept as numpy)
 # ─────────────────────────────────────────────────────────────
 
@@ -887,11 +656,8 @@ def compute_voxel_feature_grid(
 
     fv = np.ascontiguousarray(v[f], dtype=np.float64)
 
-    # ── Main face-voxel loop (numba or numpy) ───────────────
-    if _HAS_NUMBA:
-        _compute_face_voxels_jit(fv, res, sa, qf, ve)
-    else:
-        _compute_face_voxels_np(fv, res, sa, qf, ve)
+    # Main face-voxel loop (numba JIT)
+    _compute_face_voxels_jit(fv, res, sa, qf, ve)
 
     occupied = sa > 1e-15
 
@@ -924,17 +690,14 @@ def compute_voxel_feature_grid(
     except Exception:
         pass
 
-    # ── EAD (numba or numpy) ────────────────────────────────
+    # ── EAD ─────────────────────────────────────────────────
     ead = np.zeros((res, res, res), dtype=np.float64)
     try:
         e_verts = np.ascontiguousarray(mesh.face_adjacency_edges, dtype=np.int64)
         signed = _signed_dihedral_defects(mesh)
         if signed is not None and len(signed) == len(e_verts):
             signed = np.ascontiguousarray(signed, dtype=np.float64)
-            if _HAS_NUMBA:
-                _rasterize_edges_jit(v, e_verts, signed, res, ead)
-            else:
-                _rasterize_edges_np(v, e_verts, signed, res, ead)
+            _rasterize_edges_jit(v, e_verts, signed, res, ead)
     except Exception:
         pass
 
@@ -945,7 +708,7 @@ def compute_voxel_feature_grid(
 
 
 # ─────────────────────────────────────────────────────────────
-# Viz endpoint helper (unchanged)
+# Viz endpoint helper — uses common.normalize.unit_bbox internally
 # ─────────────────────────────────────────────────────────────
 
 
@@ -955,7 +718,7 @@ def compute_voxel_features_viz(mesh: trimesh.Trimesh, res: int = 16) -> dict:
     vmin = verts_raw.min(axis=0)
     vmax = verts_raw.max(axis=0)
     bbox_scale = float((vmax - vmin).max())
-    mesh_norm = _normalize_for_voxels(mesh, margin=0.9)
+    mesh_norm = unit_bbox(mesh, margin=0.9)
     grid, occupied = compute_voxel_feature_grid(mesh_norm, res)
     occ = np.argwhere(occupied)
     n_vox = int(len(occ))
@@ -984,7 +747,7 @@ def compute_voxel_features_viz(mesh: trimesh.Trimesh, res: int = 16) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────
-# Yarotsky embedder (multi-resolution aggregation, unchanged)
+# Yarotsky embedder (multi-resolution aggregation)
 # ─────────────────────────────────────────────────────────────
 
 
@@ -999,15 +762,6 @@ class YarotskyEmbedder(BaseEmbedder):
     def __init__(self, resolutions: tuple = (4, 8, 16)):
         self.resolutions = list(resolutions)
         self.dim = 7 + len(self.resolutions) * _N_VOXEL_CH * 5
-
-    @staticmethod
-    def _normalise(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-        m = mesh.copy()
-        m.vertices = m.vertices - m.vertices.mean(axis=0)
-        s = float(np.max(np.linalg.norm(m.vertices, axis=1)))
-        if s > 0:
-            m.vertices = m.vertices / s
-        return m
 
     def _global_features(self, mesh: trimesh.Trimesh) -> np.ndarray:
         v = mesh.vertices.astype(np.float64)
@@ -1055,7 +809,7 @@ class YarotskyEmbedder(BaseEmbedder):
         )
 
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
-        m = self._normalise(mesh)
+        m = unit_sphere(mesh)
         parts: list[np.ndarray] = [self._global_features(m)]
         for res in self.resolutions:
             grid, occupied = compute_voxel_feature_grid(m, res)

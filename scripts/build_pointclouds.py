@@ -1,226 +1,120 @@
 """
 scripts/build_pointclouds.py
 ─────────────────────────────────────────────────────────────
-Pre-compute FPS-subsampled surface point clouds for every catalogue mesh.
+Pre-compute farthest-point-sampled point clouds for every processed mesh,
+mirroring what /align needs at query time.
 
-Consumed by ``api.main`` /align — when the target mesh's pre-computed
-points exist, the endpoint skips per-request sampling and just loads
-``(n_points, 3) float32`` from disk (typical 2× speedup, more if FPS is
-the live bottleneck).
+Saves to:
+    {pointclouds_dir}/{shard}/{model_id}.npy        # (N, 3) float32
 
-Output layout (mirrors data/processed/meshes/):
+Sharding (first 2 chars of model_id) matches data/processed/meshes/.
 
-    data/processed/pointclouds/
-        00/
-            00000014.npy       ← (n_points, 3) float32, display-frame
-            00000042.npy
-            ...
-        01/
-        ...
+At /align time the API loads these via embedders.registration.load_points_by_id,
+skipping ~30-60% of the alignment cost per request.
 
-Each .npy holds the FPS-subsampled surface of the **display-normalised**
-mesh (centered on its vertex centroid, scaled so max bbox dim = 1.8) —
-matching exactly the frame the /align endpoint operates in.
+  python -m scripts.build_pointclouds --workers -1 --n-points 4096
 
-Each file is ~48 KB at n_points=4096. For a 14,608-mesh catalogue:
-~700 MB total.
-
-Parallelism
-───────────
-Mesh loading + FPS sampling is farmed out to joblib worker processes
-(loky backend, spawn-safe). The main process only handles dispatch and
-progress reporting; workers do the heavy lifting.
-
-Resumability
-────────────
-Already-cached models are skipped by default. Use ``--force`` to
-regenerate everything.
-
-Usage
-─────
-    python scripts/build_pointclouds.py
-    python scripts/build_pointclouds.py --workers 8 --n-points 4096
-    python scripts/build_pointclouds.py --force         # overwrite existing
-    python scripts/build_pointclouds.py --limit 100     # smoke test
+Heavy lifting (FPS, mesh I/O, parallel orchestration) is in common.*.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import sqlite3
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
-from tqdm import tqdm
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger(__name__)
-
-# ── project root on sys.path ─────────────────────────────────
-_PROJECT_ROOT = str(Path(__file__).parent.parent)
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 sys.path.insert(0, _PROJECT_ROOT)
 
-# ── joblib import (optional — graceful fallback) ─────────────
-try:
-    from joblib import Parallel, delayed as jdelayed
+from common import db as catalog_db
+from common.normalize import for_display
+from common.parallel import chunked, ensure_path, run_chunks
 
-    _HAS_JOBLIB = True
-except ImportError:
-    _HAS_JOBLIB = False
-    log.warning(
-        "joblib not installed — running sequentially. "
-        "Install with: pip install joblib"
-    )
+log = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────
-# Worker function (module-level so loky/spawn can pickle it)
+# Worker (top-level so loky can pickle it)
 # ─────────────────────────────────────────────────────────────
 
 
-def _sample_one_chunk(
+def _sample_chunk(
     chunk: list[tuple[str, str]],
-    out_dir_str: str,
+    pointclouds_dir_str: str,
+    processed_dir_str: str,
     n_points: int,
     oversample: int,
-    force: bool,
     project_root: str,
-) -> list[tuple[str, str, int]]:
+) -> list[tuple[str, bool, str]]:
+    """Sample point clouds for one chunk of meshes.
+
+    Returns list of (model_id, ok, message). `message` is empty on
+    success or contains the failure reason.
     """
-    Worker function called in a subprocess by joblib.
+    ensure_path(project_root)
 
-    Each chunk holds many (model_id, mesh_path_str) pairs. For each, the
-    worker:
-      1. Loads the mesh.
-      2. Display-normalises it (center + scale to max-bbox-dim=1.8).
-      3. Surface-samples ``n_points * oversample`` uniform points.
-      4. FPS-subsamples to ``n_points`` (if fpsample installed).
-      5. Saves to ``{out_dir}/{shard}/{model_id}.npy``.
+    from common.mesh_io import load_mesh as _load_mesh
+    from common.normalize import for_display as _for_display
+    from common.surface import sample_fps as _sample_fps
 
-    Returns list of (model_id, status, npoints) where status is one of:
-        "ok"      : freshly computed and saved
-        "skip"    : cache file already exists, --force not passed
-        "empty"   : mesh had no faces / failed to parse
-        "error: …": exception during sampling
-    """
-    # Ensure imports work in spawned processes
-    if project_root not in sys.path:
-        sys.path.insert(0, project_root)
+    pointclouds_dir = Path(pointclouds_dir_str)
+    processed_dir = Path(processed_dir_str)
+    out: list[tuple[str, bool, str]] = []
 
-    import trimesh  # noqa: WPS433
-    from embedders.registration import normalize_for_display  # noqa: WPS433
-
-    try:
-        import fpsample  # noqa: WPS433
-
-        has_fps = True
-    except ImportError:
-        has_fps = False
-
-    out_dir = Path(out_dir_str)
-    results: list[tuple[str, str, int]] = []
-
-    for model_id, mesh_path_str in chunk:
-        shard = model_id[:2]
-        out_path = out_dir / shard / f"{model_id}.npy"
-
-        if out_path.exists() and not force:
-            results.append((model_id, "skip", 0))
-            continue
-
+    for model_id, mesh_rel in chunk:
+        mesh_path = processed_dir / mesh_rel
         try:
-            mesh = trimesh.load(mesh_path_str, force="mesh", process=False)
-            if isinstance(mesh, trimesh.Scene):
-                mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
-            if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
-                results.append((model_id, "empty", 0))
+            mesh = _load_mesh(mesh_path)
+            if mesh is None:
+                out.append((model_id, False, "load_mesh returned None"))
                 continue
 
-            # ── Display-frame normalisation (shared with api._normalize_for_display)
-            mesh_disp = normalize_for_display(mesh)
+            # /align operates in the display frame; match it here so
+            # cached points and live target points are interchangeable.
+            mesh_disp = _for_display(mesh)
+            pts = _sample_fps(mesh_disp, n_points=n_points, oversample=oversample)
 
-            # ── Surface sample + FPS subsample
-            n_request = int(n_points * oversample) if has_fps else int(n_points)
-            pts, _ = trimesh.sample.sample_surface(mesh_disp, n_request)
-            pts = pts.astype(np.float32)
-
-            if has_fps and len(pts) > n_points:
-                idx = fpsample.bucket_fps_kdline_sampling(
-                    pts,
-                    n_points,
-                    h=5,
-                    start_idx=0,
-                )
-                pts = pts[np.asarray(idx, dtype=np.int64)]
-
-            # ── Ensure fixed shape (rare meshes might fall short)
-            if len(pts) < n_points:
-                extra, _ = trimesh.sample.sample_surface(
-                    mesh_disp,
-                    n_points - len(pts),
-                )
-                pts = np.vstack([pts, extra.astype(np.float32)])
-            elif len(pts) > n_points:
-                pts = pts[:n_points]
-
-            # ── Save
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(str(out_path), pts.astype(np.float32, copy=False))
-            results.append((model_id, "ok", int(len(pts))))
-
-        except Exception as exc:  # noqa: BLE001
-            results.append((model_id, f"error: {exc!r}", 0))
-
-    return results
-
-
-# ─────────────────────────────────────────────────────────────
-# Dispatcher helpers
-# ─────────────────────────────────────────────────────────────
-
-
-def _gather_pairs(
-    processed_dir: Path,
-    db_path: Path,
-    out_dir: Path,
-    force: bool,
-    limit: int,
-) -> list[tuple[str, str]]:
-    """Pull (model_id, full_mesh_path) from the DB, skipping already-cached
-    rows (unless --force). Returns string paths for clean cross-process
-    pickling."""
-    conn = sqlite3.connect(str(db_path))
-    rows = conn.execute(
-        "SELECT model_id, mesh_path FROM models WHERE mesh_path != ''",
-    ).fetchall()
-    conn.close()
-
-    pairs: list[tuple[str, str]] = []
-    for model_id, mesh_path in rows:
-        full = processed_dir / mesh_path
-        if not full.exists():
-            continue
-        if not force:
             shard = model_id[:2]
-            if (out_dir / shard / f"{model_id}.npy").exists():
-                continue
-        pairs.append((model_id, str(full)))
+            out_dir = pointclouds_dir / shard
+            out_dir.mkdir(parents=True, exist_ok=True)
+            np.save(str(out_dir / f"{model_id}.npy"), pts.astype(np.float32))
+            out.append((model_id, True, ""))
 
-    if limit > 0:
-        pairs = pairs[:limit]
-    return pairs
+        except Exception as e:
+            out.append((model_id, False, repr(e)))
+
+    return out
 
 
-def _chunked(lst: list, size: int):
-    for i in range(0, len(lst), size):
-        yield lst[i : i + size]
+# ─────────────────────────────────────────────────────────────
+# Discovery
+# ─────────────────────────────────────────────────────────────
+
+
+def discover_pending(
+    db_path: Path,
+    processed_dir: Path,
+    pointclouds_dir: Path,
+    limit: int | None,
+    force: bool,
+) -> list[tuple[str, str]]:
+    """Return (model_id, mesh_rel) pairs that need point clouds built."""
+    pairs = catalog_db.list_indexable_models(db_path)
+    todo: list[tuple[str, str]] = []
+    for mid, rel in pairs:
+        # quick sanity check that the mesh actually exists
+        if not (processed_dir / rel).exists():
+            continue
+        out_path = pointclouds_dir / mid[:2] / f"{mid}.npy"
+        if not force and out_path.exists():
+            continue
+        todo.append((mid, rel))
+        if limit and len(todo) >= limit:
+            break
+    return todo
 
 
 # ─────────────────────────────────────────────────────────────
@@ -229,201 +123,86 @@ def _chunked(lst: list, size: int):
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description="Pre-compute FPS-subsampled point clouds for /align",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
     )
-    ap.add_argument(
-        "--processed",
-        type=Path,
-        default=Path("data/processed"),
-        help="Where data/processed/meshes/ lives (default: data/processed)",
+
+    parser = argparse.ArgumentParser(
+        description="Pre-compute FPS point clouds for /align"
     )
-    ap.add_argument(
-        "--db",
-        type=Path,
-        default=Path("data/catalogue.db"),
-        help="SQLite catalogue (default: data/catalogue.db)",
+    parser.add_argument("--db", default="data/catalogue.db")
+    parser.add_argument("--processed", default="data/processed")
+    parser.add_argument(
+        "--pointclouds",
+        default="data/processed/pointclouds",
+        help="Output directory (will be sharded by first 2 chars of model_id)",
     )
-    ap.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="Output directory (default: <processed>/pointclouds)",
-    )
-    ap.add_argument(
+    parser.add_argument(
         "--n-points",
         type=int,
         default=4096,
-        help="Points per mesh after FPS subsampling (default: 4096)",
+        help="Final FPS sample size (default matches /align default)",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--oversample",
         type=int,
         default=4,
-        help="Uniform-sample this multiple of n_points first, then FPS to "
-        "n_points. Larger → more uniform spatial coverage, slower. "
-        "Default: 4 → sample 16384 then FPS-subsample to 4096.",
+        help="Uniform oversample factor before FPS (higher = more uniform but slower)",
     )
-    ap.add_argument(
-        "--workers",
-        type=int,
-        default=0,
-        help="Parallel worker processes. 0 = all CPUs (default), 1 = "
-        "sequential (easy debugging), N = exactly N workers.",
+    parser.add_argument(
+        "--workers", type=int, default=1, help="joblib workers (-1 = all CPUs)"
     )
-    ap.add_argument(
-        "--chunk-size",
-        type=int,
-        default=32,
-        help="Meshes per worker job (default: 32). Larger → less IPC "
-        "overhead, coarser progress updates.",
+    parser.add_argument(
+        "--chunk-size", type=int, default=32, help="Meshes per worker chunk"
     )
-    ap.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite existing .npy files (default: skip them).",
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--force", action="store_true", help="Re-sample even if cached file exists"
     )
-    ap.add_argument(
-        "--limit",
-        type=int,
-        default=0,
-        help="Max meshes to process (0 = all). Useful for smoke tests.",
-    )
-    args = ap.parse_args()
+    args = parser.parse_args()
 
-    if not args.db.exists():
-        log.error(f"DB not found: {args.db}")
-        sys.exit(1)
-    if not (args.processed / "meshes").exists():
-        log.error(f"meshes dir not found: {args.processed / 'meshes'}")
-        sys.exit(1)
+    db_path = Path(args.db)
+    processed_dir = Path(args.processed)
+    pc_dir = Path(args.pointclouds)
+    pc_dir.mkdir(parents=True, exist_ok=True)
 
-    out_dir = args.out if args.out is not None else (args.processed / "pointclouds")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log.info(f"Output: {out_dir}")
-    log.info(
-        f"n_points={args.n_points}  oversample={args.oversample}  "
-        f"force={args.force}"
+    todo = discover_pending(
+        db_path, processed_dir, pc_dir, limit=args.limit, force=args.force
     )
-
-    # joblib uses -1 to mean "all CPUs"
-    n_jobs = args.workers if args.workers > 0 else -1
-
-    # ── Gather pending work ─────────────────────────────────
-    pairs = _gather_pairs(
-        args.processed,
-        args.db,
-        out_dir,
-        force=args.force,
-        limit=args.limit,
-    )
-    if not pairs:
-        log.info("Nothing to do (everything already cached, or DB empty).")
+    log.info(f"{len(todo)} meshes pending point-cloud generation")
+    if not todo:
+        log.info("Nothing to do — exiting.")
         return
 
-    log.info(f"{len(pairs)} meshes to process")
+    ok = 0
+    fail = 0
 
-    # ── Run ─────────────────────────────────────────────────
-    t0 = time.perf_counter()
-    counts = {"ok": 0, "skip": 0, "empty": 0, "error": 0}
-    errors: list[tuple[str, str]] = []
-
-    force_sequential = (not _HAS_JOBLIB) or (n_jobs == 1)
-
-    if force_sequential:
-        if not _HAS_JOBLIB:
-            log.info("Sequential mode (joblib not installed)")
+    def _on_result(item):
+        nonlocal ok, fail
+        _, success, _ = item
+        if success:
+            ok += 1
         else:
-            log.info("Sequential mode (--workers 1)")
-        pbar = tqdm(pairs, desc="  pointclouds", unit="mesh")
-        for model_id, mesh_path in pbar:
-            results = _sample_one_chunk(
-                [(model_id, mesh_path)],
-                str(out_dir),
-                args.n_points,
-                args.oversample,
-                args.force,
-                _PROJECT_ROOT,
-            )
-            for mid, status, _ in results:
-                if status == "ok":
-                    counts["ok"] += 1
-                elif status == "skip":
-                    counts["skip"] += 1
-                elif status == "empty":
-                    counts["empty"] += 1
-                else:
-                    counts["error"] += 1
-                    errors.append((mid, status))
-            pbar.set_postfix(**counts)
-    else:
-        chunks = list(_chunked(pairs, args.chunk_size))
-        log.info(
-            f"Parallel mode: {len(chunks)} chunks × {args.chunk_size} "
-            f"meshes, n_jobs={n_jobs}"
-        )
+            fail += 1
 
-        pbar = tqdm(total=len(pairs), desc="  pointclouds", unit="mesh")
-        results_gen = Parallel(
-            n_jobs=n_jobs,
-            backend="loky",
-            return_as="generator",
-            verbose=0,
-        )(
-            jdelayed(_sample_one_chunk)(
-                chunk,
-                str(out_dir),
-                args.n_points,
-                args.oversample,
-                args.force,
-                _PROJECT_ROOT,
-            )
-            for chunk in chunks
-        )
-        for chunk_results in results_gen:
-            for mid, status, _ in chunk_results:
-                if status == "ok":
-                    counts["ok"] += 1
-                elif status == "skip":
-                    counts["skip"] += 1
-                elif status == "empty":
-                    counts["empty"] += 1
-                else:
-                    counts["error"] += 1
-                    errors.append((mid, status))
-                pbar.update(1)
-            pbar.set_postfix(**counts)
-        pbar.close()
-
-    elapsed = time.perf_counter() - t0
-    rate = counts["ok"] / max(elapsed, 1e-3)
-
-    log.info(f"\n{'=' * 60}")
-    log.info(
-        f"Done in {elapsed:.1f}s — "
-        f"ok={counts['ok']}  skip={counts['skip']}  "
-        f"empty={counts['empty']}  error={counts['error']}  "
-        f"({rate:.0f} mesh/s)"
+    chunks = list(chunked(todo, args.chunk_size))
+    run_chunks(
+        chunks,
+        _sample_chunk,
+        str(pc_dir),
+        str(processed_dir),
+        int(args.n_points),
+        int(args.oversample),
+        _PROJECT_ROOT,
+        n_jobs=args.workers,
+        desc="pointclouds",
+        unit="mesh",
+        on_result=_on_result,
     )
 
-    if errors:
-        log.warning(f"\n{len(errors)} failures (first 10):")
-        for mid, status in errors[:10]:
-            log.warning(f"  {mid}: {status}")
-
-    # ── Quick storage summary ───────────────────────────────
-    total_bytes = 0
-    n_files = 0
-    for p in out_dir.rglob("*.npy"):
-        total_bytes += p.stat().st_size
-        n_files += 1
-    log.info(
-        f"\nCache size: {n_files} files, "
-        f"{total_bytes / (1024**2):.1f} MB total "
-        f"(avg {total_bytes / max(n_files, 1) / 1024:.1f} KB/file)"
-    )
-    log.info(f"{'=' * 60}")
+    log.info(f"Done: {ok} ok, {fail} failed")
 
 
 if __name__ == "__main__":

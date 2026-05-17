@@ -11,7 +11,7 @@ Setup (one-time):
     git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2 vendor/Hunyuan3D-2
     cd vendor/Hunyuan3D-2 && pip install -r requirements.txt && pip install -e .
     cd ../..
-    huggingface-cli download tencent/Hunyuan3D-2 \
+    huggingface-cli download tencent/Hunyuan3D-2 \\
         --include "hunyuan3d-dit-v2-0/*" --local-dir ./data/hunyuan3d
 
 Enable in API:
@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 import trimesh
+
+from common.surface import sample_points_with_normals
 
 from .base import BaseEmbedder, EmbedderRegistry
 
@@ -126,27 +127,17 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
     # ── sampling ──────────────────────────────────────────────
 
-    def _mesh_to_pointcloud(self, mesh: trimesh.Trimesh) -> "torch.Tensor":
+    def _mesh_to_pointcloud(self, mesh: trimesh.Trimesh):
         """
-        Sample n_points from mesh surface with normals.
-        Returns (1, 6, N) float32 tensor on self.device.
-          channels: [x, y, z, nx, ny, nz]
+        Sample n_points from mesh surface with normals, normalised to
+        unit sphere.  Returns (1, 6, N) float32 tensor on self.device.
+            channels: [x, y, z, nx, ny, nz]
         """
-        pts, face_idx = trimesh.sample.sample_surface(mesh, self.n_points)
-        normals = mesh.face_normals[face_idx].astype(np.float32)
-        pts = pts.astype(np.float32)
-
-        # normalise to unit sphere
-        pts -= pts.mean(axis=0)
-        scale = np.max(np.linalg.norm(pts, axis=1)) + 1e-8
-        pts /= scale
-
-        # normalise normals
-        norms = np.linalg.norm(normals, axis=1, keepdims=True) + 1e-8
-        normals /= norms
-
+        pts, normals = sample_points_with_normals(
+            mesh, self.n_points, normalize="sphere"
+        )
         # shape: (1, 6, N)
-        pc = np.concatenate([pts, normals], axis=1).T[np.newaxis]  # (1, 6, N)
+        pc = np.concatenate([pts, normals], axis=1).T[np.newaxis]
         return self._torch.from_numpy(pc).float().to(self.device)
 
     # ── embed ─────────────────────────────────────────────────

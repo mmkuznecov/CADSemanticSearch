@@ -4,10 +4,9 @@ embedders/registration.py
 Rigid (or rotation-free) mesh-to-mesh alignment.
 
 Pipeline:
-    1. Sample surface points from each mesh (oversample, then FPS-subsample
-       via fpsample if available — gives more uniform spatial coverage
-       than uniform random surface sampling, which directly improves PCA
-       axis stability on long/elongated parts).
+    1. Sample surface points from each mesh via common.surface.sample_fps
+       (oversample uniformly + FPS subsample for more uniform spatial
+       coverage — directly improves PCA-axis stability).
     2. PCA coarse alignment. Build 4 axis-flip candidates (sign ambiguity
        of eigenvectors), force det(R) = +1 so we never reflect, pick the
        candidate with smallest nearest-neighbour RMS to target.
@@ -28,6 +27,11 @@ For the catalogue (target) side, point clouds can be pre-computed offline
 by ``scripts/build_pointclouds.py`` and loaded at /align time, skipping
 the per-request sampling step. Pass them via ``target_points=...``
 (and optionally ``source_points=...``).
+
+Display-frame normalisation
+───────────────────────────
+``normalize_for_display`` is re-exported from ``common.normalize`` for
+back-compat. New code should import directly from common.normalize.
 """
 
 from __future__ import annotations
@@ -39,58 +43,25 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
+from common.normalize import for_display as normalize_for_display  # back-compat
+from common.surface import sample_fps
+
 log = logging.getLogger(__name__)
 
 
-try:
-    import fpsample
-
-    _HAS_FPSAMPLE = True
-except ImportError:
-    _HAS_FPSAMPLE = False
-
-
-# ─────────────────────────────────────────────────────────────
-# Display-frame normalisation
-# ─────────────────────────────────────────────────────────────
-
-
-def normalize_for_display(
-    mesh: trimesh.Trimesh, target_max_dim: float = 1.8
-) -> trimesh.Trimesh:
-    """
-    Mirror the client-side display normalisation in App.jsx:
-
-        geo.center()                          # bbox center → origin
-        geo.scale(target_max_dim / maxDim)    # bbox max dim → 1.8
-
-    Important: THREE.js ``BufferGeometry.center()`` translates by the
-    **bounding-box centre**, NOT the vertex mean. For most CAD meshes
-    these are close, but for strongly asymmetric meshes (cones, long
-    parts with heavy heads) the vertex mean is biased toward the dense
-    side and the resulting frame doesn't match the UI's frame.
-
-    Sampling, alignment, and voxelization-by-id should all use this
-    function so the server's display frame matches the client's exactly,
-    which lets us return 4×4 matrices that apply directly to the React
-    BufferGeometry without coordinate-frame gymnastics.
-    """
-    m = mesh.copy()
-    verts = m.vertices.astype(np.float64)
-    vmin = verts.min(axis=0)
-    vmax = verts.max(axis=0)
-    center = (vmin + vmax) * 0.5  # ← bbox center, matches THREE.js
-    verts = verts - center
-    extents = vmax - vmin
-    max_dim = float(extents.max())
-    if max_dim > 1e-12:
-        verts = verts * (target_max_dim / max_dim)
-    m.vertices = verts
-    return m
+# Re-export so existing imports keep working:
+#     from embedders.registration import normalize_for_display
+__all__ = [
+    "align_meshes",
+    "load_points_by_id",
+    "normalize_for_display",
+    "points_path_for",
+    "sample_mesh_points",
+]
 
 
 # ─────────────────────────────────────────────────────────────
-# Sampling
+# Sampling (thin wrapper for back-compat)
 # ─────────────────────────────────────────────────────────────
 
 
@@ -99,37 +70,8 @@ def sample_mesh_points(
     n_points: int = 4096,
     oversample: int = 4,
 ) -> np.ndarray:
-    """
-    Surface-sample a mesh and (if fpsample is installed) refine the
-    distribution via farthest-point sampling.
-
-    Strategy: draw ``n_points * oversample`` uniform surface points, then
-    keep the FPS-selected subset of size ``n_points``. FPS gives much more
-    uniform spatial coverage than uniform sampling — important here
-    because PCA on a non-uniformly-sampled long part biases the long axis
-    toward whichever region got oversampled by chance.
-
-    If fpsample is not installed, falls back to plain uniform sampling.
-    """
-    n_request = int(n_points * oversample) if _HAS_FPSAMPLE else n_points
-    pts, _ = trimesh.sample.sample_surface(mesh, n_request)
-    pts = pts.astype(np.float32)
-
-    if _HAS_FPSAMPLE and len(pts) > n_points:
-        # bucket_fps_kdline is the fastest variant. h=5 is a good default
-        # for point clouds in the 4k-50k range per the fpsample bench.
-        try:
-            idx = fpsample.bucket_fps_kdline_sampling(
-                pts,
-                n_points,
-                h=5,
-                start_idx=0,
-            )
-            pts = pts[np.asarray(idx, dtype=np.int64)]
-        except Exception as e:
-            log.debug(f"fpsample failed, using uniform sampling: {e}")
-
-    return pts
+    """Back-compat wrapper for common.surface.sample_fps."""
+    return sample_fps(mesh, n_points=n_points, oversample=oversample)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -317,7 +259,6 @@ def align_meshes(
         pca_signs      : (s0, s1, s2) eigenvector signs of chosen candidate
         iterations     : ICP iteration count
         n_points       : min(|source|, |target|) actually used
-        fpsample_used  : whether fpsample-accelerated FPS was used
         target_cached  : whether target_points were pre-computed
         source_cached  : whether source_points were pre-computed
     """
@@ -326,7 +267,7 @@ def align_meshes(
         P = np.ascontiguousarray(source_points, dtype=np.float32)
         source_cached = True
     elif source is not None:
-        P = sample_mesh_points(source, n_points=n_points)
+        P = sample_fps(source, n_points=n_points)
         source_cached = False
     else:
         raise ValueError("align_meshes needs either `source` or `source_points`")
@@ -336,7 +277,7 @@ def align_meshes(
         Q = np.ascontiguousarray(target_points, dtype=np.float32)
         target_cached = True
     elif target is not None:
-        Q = sample_mesh_points(target, n_points=n_points)
+        Q = sample_fps(target, n_points=n_points)
         target_cached = False
     else:
         raise ValueError("align_meshes needs either `target` or `target_points`")
@@ -387,7 +328,6 @@ def align_meshes(
         "pca_signs": best["signs"],
         "iterations": len(hist),
         "n_points": int(min(len(P), len(Q))),
-        "fpsample_used": _HAS_FPSAMPLE,
         "target_cached": target_cached,
         "source_cached": source_cached,
     }
