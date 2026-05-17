@@ -8,9 +8,10 @@ export default defineConfig({
     port: 5173,
     allowedHosts: ["mikhail.deployka.ru", "potatohd.tplinkdns.com"],
     proxy: {
-      "/search": "http://localhost:8000",
-      "/model": "http://localhost:8000",
-      "/health": "http://localhost:8000",
+      "/api": {
+        target: "http://localhost:8000",
+        rewrite: (path) => path.replace(/^\/api/, ""),
+      },
     },
   },
 });
