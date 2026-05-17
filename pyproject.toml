@@ -3,7 +3,6 @@ name = "cad-search"
 version = "0.1.0"
 description = "Semantic search for CAD models using physics-informed + neural embeddings"
 requires-python = "==3.10.*"
-
 dependencies = [
     # core geometry
     "trimesh[easy]==4.11.4",
@@ -25,7 +24,42 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "python-multipart>=0.0.9",
+
+    # voxel feature JIT
+    # numba accelerates the Sutherland-Hodgman per-voxel clipping kernels
+    # in embedders/physics.py by ~50-100x. The code has a pure-numpy
+    # fallback if it's missing, but the fallback is impractically slow
+    # for catalogue-scale feature builds.
+    "numba>=0.59",
+
+    # parallelism for build_index.py / build_pointclouds.py
+    # joblib's loky backend is spawn-safe and pickles top-level worker
+    # functions cleanly across macOS/Windows/Linux. Scripts fall back to
+    # sequential mode without it, but a 14k-mesh build would take all day.
+    "joblib>=1.3",
+
+    # farthest-point subsampling for alignment + point cloud cache
+    # fpsample's bucket_fps_kdline gives much more uniform spatial
+    # coverage than uniform random sampling, which directly improves
+    # PCA-axis stability in the ICP coarse step. Falls back to uniform
+    # sampling if unavailable.
+    "fpsample>=0.3.3",
 ]
+
+# ───────────────────────────────────────────────────────────────────
+# Optional: Hunyuan3D neural embedder
+# ───────────────────────────────────────────────────────────────────
+# The hy3dgen package is NOT on PyPI as a regular release. To enable
+# the Hunyuan3D embedder, clone the upstream repo and install it
+# editable:
+#
+#   git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2 vendor/Hunyuan3D-2
+#   cd vendor/Hunyuan3D-2 && pip install -r requirements.txt && pip install -e .
+#
+# Then set USE_HUNYUAN=1 when running the API. Without it, the embedder
+# registers but returns zero vectors and the rest of the system still
+# works normally.
+# ───────────────────────────────────────────────────────────────────
 
 [project.optional-dependencies]
 # use this instead of faiss-gpu on a CPU-only machine:
@@ -38,6 +72,14 @@ dev = [
     "jupyter",
     "matplotlib",
     "open3d>=0.18",
+
+    # used by scripts/visualize_embeddings.py + the per-point PCA tools
+    # in scripts/export_pointcloud_pca.py (sklearn's KDTree + PCA + t-SNE)
+    "scikit-learn>=1.3",
+
+    # optional UMAP path in visualize_embeddings.py (it's already gated
+    # by an ImportError check, so install only if you want UMAP plots)
+    "umap-learn>=0.5",
 ]
 
 [build-system]
