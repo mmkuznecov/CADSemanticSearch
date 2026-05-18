@@ -1,0 +1,15 @@
+# Node deps and Vite build output — rebuilt inside the image.
+node_modules/
+dist/
+.vite/
+
+# Editor / OS
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+
+# Local debugging
+coverage/
+.nyc_output/

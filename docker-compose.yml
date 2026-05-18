@@ -1,0 +1,31 @@
+services:
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+
+  ui:
+    # Built from ui/ as its own context — the project root's
+    # .dockerignore excludes ui/, so the API build stays small.
+    build:
+      context: ./ui
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+  # Same image as api, but with `python` as the entrypoint so callers
+  # supply just the module:
+  #   docker compose run --rm tools -m scripts.download_abc --n-chunks 3
+  #   docker compose run --rm tools -m dataset.processor
+  #   docker compose run --rm tools -m scripts.build_index
+  # Profile-gated so it doesn't start on `docker compose up`.
+  tools:
+    build: .
+    profiles: ["tools"]
+    volumes:
+      - ./data:/app/data
+    entrypoint: ["python"]
