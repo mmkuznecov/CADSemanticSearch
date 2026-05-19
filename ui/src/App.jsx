@@ -4,7 +4,7 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 
 import { API_BASE, EMBEDDERS, FEATURE_CHANNELS } from "./constants";
-import { fmtNum, fmtInt } from "./lib/format";
+import { fmtNum, fmtInt } from "./utils/format";
 
 import useLocalMesh    from "./hooks/useLocalMesh";
 import useRemoteMesh   from "./hooks/useRemoteMesh";

@@ -1,7 +1,7 @@
 import useRemoteMesh from "../hooks/useRemoteMesh";
 import MeshCanvas from "./MeshCanvas";
 import EmptyCanvas from "./EmptyCanvas";
-import { fmtNum, fmtInt } from "../lib/format";
+import { fmtNum, fmtInt } from "../utils/format";
 import { API_BASE } from "../constants";
 
 /**

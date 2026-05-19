@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect } from "react";
-import { loadGeometryFromFile } from "../lib/meshLoader";
+import { loadGeometryFromFile } from "../utils/meshLoader";
 
 /**
  * Load + parse + normalise an uploaded mesh File into a BufferGeometry.

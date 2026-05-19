@@ -47,6 +47,25 @@ neural = [
   "torch>=2.1",
   # hy3dgen installed separately from source — see embedders/hunyuan3d.py
 ]
+# Hugging Face dataset distribution: needed by
+# scripts/pack_and_upload_hf.py, scripts/pull_from_hf.py.
+# Not required for the API or local pipeline — keeps the Docker
+# image lean by default.
+hf = [
+  "huggingface_hub>=0.24",   # upload_large_folder() was added in 0.24
+  "webdataset>=0.2",         # tar shard reader/writer
+]
+# Convenience aggregate for plain pip users. uv users should reach for
+# `uv sync --all-extras` instead — same effect, more idiomatic.
+all = [
+  "cad-search[viz,neural,hf]",
+]
+
+# Dev tooling lives in a PEP 735 dependency group rather than in
+# optional-dependencies. uv installs this by default with `uv sync`;
+# pip 24.1+ users get it with `pip install --group dev .`. Either way
+# it stays out of the published wheel.
+[dependency-groups]
 dev = [
   "pytest>=7.4",
   "ruff>=0.4",

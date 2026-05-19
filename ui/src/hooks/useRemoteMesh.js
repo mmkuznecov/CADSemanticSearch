@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { loadGeometryFromUrl } from "../lib/meshLoader";
+import { loadGeometryFromUrl } from "../utils/meshLoader";
 
 /**
  * Fetch + parse + normalise a remote mesh URL.
