@@ -6,6 +6,98 @@ Built against the ABC dataset (Koch et al., 2019; ~1M parametric CAD models).
 
 ---
 
+## Quick start
+
+### Disk requirements
+
+| Stage | Space needed |
+|---|---|
+| Downloading shards | ~70 GB (shards land in `data/shards/`) |
+| During extraction | ~1 GB extra headroom (each shard is deleted after it is unpacked) |
+| After extraction | ~35 GB (meshes + point clouds + index + catalogue) |
+| **Minimum free space to start recommendations** | **~90-100 GB** |
+
+The `.cache/` directory written by `huggingface_hub` is deleted automatically once the download finishes (~few hundred MB freed).
+
+### 1 · Pull the dataset
+
+The easiest way is with the Docker `pull` service, which runs the pull script inside the same image the API uses:
+
+```bash
+docker compose run --rm pull
+```
+
+Or run it directly in your local Python environment (requires `pip install -e .` first):
+
+```bash
+python -m scripts.pull_from_hf \
+    --repo mmkuznecov/cad-search-50k \
+    --dst  data
+```
+
+For private repos, pass a token:
+
+```bash
+HF_TOKEN=hf_... docker compose run --rm pull
+# or locally:
+python -m scripts.pull_from_hf --repo mmkuznecov/cad-search-50k --dst data --token hf_...
+```
+
+### Resuming an interrupted download / extraction
+
+If the process is interrupted (power loss, disk full, Ctrl-C), progress is tracked in `data/.unpack_progress.json`. Re-run with `--skip-download` to skip re-downloading the shards and continue unpacking from where it stopped:
+
+```bash
+docker compose run --rm pull --skip-download
+# or locally:
+python -m scripts.pull_from_hf --repo mmkuznecov/cad-search-50k --dst data --skip-download
+```
+
+The script will report how many shards were already completed and extract only the remainder.
+
+If you ran out of disk space during extraction, free up space first, then re-run with `--skip-download`. The partially-extracted shard that failed will be retried from the beginning (its files may be incomplete), but all previously completed shards are skipped.
+
+### 2 · Start the stack
+
+```bash
+docker compose up
+```
+
+Open **http://localhost:8080** for the UI, or **http://localhost:8000/docs** for the API.
+
+That is the entire setup. The HF repo ships with pre-built FAISS indices, the catalogue database, meshes, and point clouds — nothing else to build.
+
+---
+
+## Building from raw ABC data
+
+Only needed if you want to index your own ABC chunks or a custom dataset.
+
+```bash
+# 1. Download ABC chunks
+python -m scripts.download_abc --formats obj feat --chunks 0 1 2
+
+# 2. Extract + normalise + write catalogue
+python -m dataset.processor --raw data/raw --processed data/processed \
+    --db data/catalogue.db --workers 8
+
+# 3. Build FAISS indices
+python -m scripts.build_index \
+    --embedders yarotsky minkowski shape_dist global_geom \
+    --workers -1 --batch-size 256
+
+# 4. (Optional) Pre-compute /align point clouds for sub-second alignment
+python -m scripts.build_pointclouds --workers -1 --n-points 4096
+
+# 5. Run the API
+uvicorn api.main:app --reload --port 8000
+
+# 6. Run the UI (separate terminal)
+cd ui && npm run dev
+```
+
+---
+
 ## Repository layout
 
 ```
@@ -51,11 +143,15 @@ cad-search/
 
   scripts/
     __init__.py                 (empty)
-    download_abc.py             Resumable HTTP downloader for ABC chunk archives.
+    pull_from_hf.py             Download + unpack the pre-built dataset from HF Hub.
+                                Resumes interrupted runs via .unpack_progress.json.
+    download_abc.py             Resumable HTTP downloader for raw ABC chunk archives.
     build_index.py              Embed all catalogued meshes, write FAISS files.
     build_pointclouds.py        Pre-compute FPS point clouds for /align target side.
     visualize_embeddings.py     PCA + UMAP scatter plots, one per embedder.
     export_pointcloud_pca.py    Single-mesh PCA-RGB point cloud + standalone HTML.
+    pack_and_upload_hf.py       Pack processed data into WebDataset shards and
+                                push to a HF Hub dataset repo.
 
   ui/
     index.html
@@ -68,11 +164,6 @@ cad-search/
       styles.css                Externalised stylesheet (was inline in App.jsx).
       constants.js              API_BASE, EMBEDDERS, FEATURE_CHANNELS, CHANNEL_LABELS,
                                 CHANNEL_HELP, FEAT_RES_OPTIONS, DISPLAY_MAX_DIM.
-      lib/
-        meshLoader.js           parseGeometry, loadGeometryFromUrl, loadGeometryFromFile.
-                                Mirrors common.normalize.for_display so server-side
-                                /align matrices apply directly to the geometry.
-        format.js               fmtNum, fmtInt for result cards / metric rows.
       hooks/
         useLocalMesh.js         Uploaded File -> BufferGeometry.
         useRemoteMesh.js        URL -> BufferGeometry with AbortController + GPU
@@ -107,7 +198,7 @@ cad-search/
 A query flows through the system end-to-end:
 
 ```
-User drags STL/PLY  ->  ui/lib/meshLoader.parseGeometry        (centre + scale 1.8)
+User drags STL/PLY  ->  ui/meshLoader.parseGeometry            (centre + scale 1.8)
                   ->  POST /search/upload                       (multipart upload)
                   ->  common.mesh_io.load_mesh_from_bytes
                   ->  common.normalize.unit_sphere
@@ -122,11 +213,11 @@ User drags STL/PLY  ->  ui/lib/meshLoader.parseGeometry        (centre + scale 1
 
 Three coordinate frames matter, all in `common/normalize.py`:
 
-| Function          | Centring         | Scale                             | Used for                                          |
-|-------------------|------------------|-----------------------------------|---------------------------------------------------|
-| `unit_sphere`     | vertex centroid  | `max(||v||) = 1`                  | FAISS query embeddings; whole-mesh embedders.     |
-| `unit_bbox`       | bbox centre      | `longest_edge -> 2*margin` (m=0.9)| Voxel feature grids (Yarotsky, /features/...).    |
-| `for_display`     | bbox centre      | `longest_edge -> 1.8`             | Anything the client renders or transforms.        |
+| Function      | Centring        | Scale                              | Used for                                        |
+|---------------|-----------------|------------------------------------|------------------------------------------------|
+| `unit_sphere` | vertex centroid | `max(‖v‖) = 1`                    | FAISS query embeddings; whole-mesh embedders.  |
+| `unit_bbox`   | bbox centre     | `longest_edge → 2*margin` (m=0.9) | Voxel feature grids (Yarotsky, /features/…).  |
+| `for_display` | bbox centre     | `longest_edge → 1.8`              | Anything the client renders or transforms.     |
 
 The third frame matches THREE.js `BufferGeometry.center() + .scale(1.8 / maxDim)` exactly (bbox-based, not vertex-mean-based). This is what makes `/align` matrices work: server and client agree on the input frame to within floating-point error, so the returned matrix can be applied directly to the client-side `BufferGeometry` with no compensating transform.
 
@@ -170,33 +261,33 @@ Concatenates L2-normalised outputs from any subset of the above, with optional p
 
 `embedders/physics.py::compute_voxel_feature_grid(mesh, res)` produces a `(7, R, R, R)` float32 grid and a `(R, R, R)` bool occupancy mask. Mesh must be pre-normalised to `(-1, 1)^3`; the public API does this via `unit_bbox(mesh, margin=0.9)`.
 
-| Channel | Meaning                                                              |
-|---------|----------------------------------------------------------------------|
-| `SA`    | Per-voxel surface area: total area of triangle pieces clipped into the voxel. |
-| `EV0`   | Smallest normalised eigenvalue of the area-weighted normal quadform. High on planar voxels. |
-| `EV1`   | Middle eigenvalue. High where the surface curves in two directions equally. |
-| `EV2`   | Largest eigenvalue. Concentrates on corners and scattered/anisotropic voxels. |
-| `VAD`   | Aggregated vertex angle defect (Gaussian curvature proxy). Spikes at tips. |
-| `EAD`   | Signed dihedral defect along edges passing through the voxel (mean curvature proxy). Positive = convex, negative = concave. |
-| `VE`    | Volume element: signed enclosed volume contributed by triangle pieces in the voxel. |
+| Channel | Meaning |
+|---------|---------|
+| `SA`  | Per-voxel surface area: total area of triangle pieces clipped into the voxel. |
+| `EV0` | Smallest normalised eigenvalue of the area-weighted normal quadform. High on planar voxels. |
+| `EV1` | Middle eigenvalue. High where the surface curves in two directions equally. |
+| `EV2` | Largest eigenvalue. Concentrates on corners and scattered/anisotropic voxels. |
+| `VAD` | Aggregated vertex angle defect (Gaussian curvature proxy). Spikes at tips. |
+| `EAD` | Signed dihedral defect along edges passing through the voxel (mean curvature proxy). Positive = convex, negative = concave. |
+| `VE`  | Volume element: signed enclosed volume contributed by triangle pieces in the voxel. |
 
 Computation: each triangle is clipped against each voxel it overlaps using Sutherland-Hodgman with ping-pong buffers. Each edge with non-zero signed dihedral defect is walked through the grid, splitting at axis crossings, contributing `defect * length_in_voxel` to each cell. Both inner loops are Numba `@njit(cache=True, fastmath=True)`; persisted JIT cache means joblib workers pay zero recompile cost after the first run.
 
 Reported speeds, ~14k-face ABC meshes:
 
-| Configuration                       | Per-mesh time         |
-|-------------------------------------|-----------------------|
-| sequential, pure Python kernels     | 12-15 s               |
-| sequential, Numba JIT               | 50-150 ms             |
-| 8-worker joblib + Numba JIT         | 6-20 ms               |
+| Configuration | Per-mesh time |
+|---|---|
+| sequential, pure Python kernels | 12–15 s |
+| sequential, Numba JIT | 50–150 ms |
+| 8-worker joblib + Numba JIT | 6–20 ms |
 
-To disable JIT for debugging, set `NUMBA_DISABLE_JIT=1` and `@njit` becomes a no-op.
+To disable JIT for debugging, set `NUMBA_DISABLE_JIT=1` — `@njit` becomes a no-op and the kernels run as plain Python.
 
 ---
 
 ## HTTP API
 
-Defaults are read from environment variables (see "Configuration" at the bottom).
+Defaults are read from environment variables (see "Configuration" below).
 
 ### `GET /health`
 Embedder list, per-index size + dim, point-cloud cache stats.
@@ -230,7 +321,7 @@ Mesh file (PLY / STL / OBJ) with `X-Mesh-Format` header so the client can dispat
 ### `POST /features/voxelize`
 Form fields:
 - `file` (required): mesh upload.
-- `resolution` (int, default 16, clamped 4-32).
+- `resolution` (int, default 16, clamped 4–32).
 
 Returns a dict suitable for `<VoxelGrid>` consumption:
 ```json
@@ -334,15 +425,15 @@ The original `App.jsx` had two ~30-line `useEffect` blocks: one POSTing the uplo
 
 The API reads these environment variables on startup:
 
-| Variable          | Default                            | Purpose                                |
-|-------------------|------------------------------------|----------------------------------------|
-| `PROCESSED_DIR`   | `data/processed`                   | Where catalogued meshes live.          |
-| `INDEX_DIR`       | `data/index`                       | FAISS files + per-embedder id-maps.    |
-| `DB_PATH`         | `data/catalogue.db`                | SQLite catalogue.                      |
-| `DEFAULT_K`       | `20`                               | Default top-k for /search/upload.      |
-| `USE_HUNYUAN`     | `0`                                | Set to `1` to load the neural embedder.|
-| `POINTCLOUDS_DIR` | `data/processed/pointclouds`       | Pre-computed /align target clouds.     |
-| `FEEDBACK_DIR`    | `data/feedback`                    | Where /feedback writes JSON + meshes.  |
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROCESSED_DIR` | `data/processed` | Where catalogued meshes live. |
+| `INDEX_DIR` | `data/index` | FAISS files + per-embedder id-maps. |
+| `DB_PATH` | `data/catalogue.db` | SQLite catalogue. |
+| `DEFAULT_K` | `20` | Default top-k for /search/upload. |
+| `USE_HUNYUAN` | `0` | Set to `1` to load the neural embedder. |
+| `POINTCLOUDS_DIR` | `data/processed/pointclouds` | Pre-computed /align target clouds. |
+| `FEEDBACK_DIR` | `data/feedback` | Where /feedback writes JSON + meshes. |
 
 The Vite dev server reads `VITE_API_PROXY` (default `http://localhost:8000`) and proxies `/search`, `/model`, `/features`, `/align`, `/feedback`, `/health` to that origin so the UI uses plain relative URLs in production builds.
 
@@ -352,77 +443,66 @@ The Vite dev server reads `VITE_API_PROXY` (default `http://localhost:8000`) and
 
 ```
 data/
-  raw/
-    obj/   abc_chunk_0000_obj_v00.7z, ...        (ABC archives, downloaded)
-    feat/  abc_chunk_0000_feat_v00.7z, ...
   processed/
     meshes/
-      00/00000014.ply                            (sharded by first 2 chars of model_id)
+      00/00000014.ply                      (sharded by first 2 chars of model_id)
       01/...
-    feats/
-      00/00000014.json
     pointclouds/
-      00/00000014.npy                            (4096x3 float32 FPS sample,
-                                                  display frame)
+      00/00000014.npy                      (4096×3 float32 FPS sample, display frame)
   index/
-    yarotsky.faiss                               (one per embedder)
-    yarotsky_ids.json                            (FAISS row -> model_id)
+    yarotsky.faiss                         (one per embedder)
+    yarotsky_ids.json                      (FAISS row → model_id)
     ...
-  catalogue.db                                   (SQLite, WAL mode)
+  catalogue.db                             (SQLite, WAL mode)
   feedback/
     <uuid>.json
     <uuid>_query.stl
 ```
 
-Sharding meshes by the first two characters of the model_id avoids huge flat directories (ABC has up to 1M models; 256 shards x ~4k each is manageable on every filesystem). The pointclouds cache uses the same sharding so a model_id maps to its cached cloud by a string prefix.
+Sharding meshes by the first two characters of the model_id avoids huge flat directories (ABC has up to 1M models; 256 shards × ~4k each is manageable on every filesystem). The pointclouds cache uses the same sharding so a model_id maps to its cached cloud by a string prefix.
+
+When building from raw ABC data, `data/raw/` also appears:
+```
+data/
+  raw/
+    obj/   abc_chunk_0000_obj_v00.7z, ...
+    feat/  abc_chunk_0000_feat_v00.7z, ...
+```
 
 ---
 
-## Operational commands
+## Local development (dev overlay)
 
-Install:
+Hot-reload for both the API and the UI:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up
 ```
-pip install -e .              # core deps
+
+The UI is served by Vite at **http://localhost:5173**. The API stays on **http://localhost:8000** with `--reload` enabled. Source directories are bind-mounted so edits take effect without rebuilding images.
+
+Install locally (outside Docker):
+
+```bash
+pip install -e .              # core deps (includes huggingface_hub)
 pip install -e .[viz]         # adds matplotlib + umap-learn
-pip install -e .[neural]      # adds torch (Hunyuan3D requires hy3dgen, see below)
+pip install -e .[neural]      # adds torch (Hunyuan3D requires hy3dgen separately)
 cd ui && npm install
 ```
 
-Pipeline, end to end:
-```
-# 1. Download ABC chunks (provide a url-list file; see scripts/download_abc.py)
-python -m scripts.download_abc --formats obj feat --chunks 0 1 2
-
-# 2. Extract + normalise + write catalogue
-python -m dataset.processor --raw data/raw --processed data/processed \
-    --db data/catalogue.db --workers 8
-
-# 3. Build FAISS indices
-python -m scripts.build_index \
-    --embedders yarotsky minkowski shape_dist global_geom \
-    --workers -1 --batch-size 256
-
-# 4. (Optional) Pre-compute /align point clouds for sub-second alignment
-python -m scripts.build_pointclouds --workers -1 --n-points 4096
-
-# 5. Run the API
-uvicorn api.main:app --reload --port 8000
-
-# 6. Run the UI (separate terminal)
-cd ui && npm run dev
-```
-
 Inspect embeddings:
-```
+
+```bash
 python -m scripts.visualize_embeddings \
     --embedders yarotsky minkowski --limit 1000 --out figs/
 ```
 
 Per-mesh PCA-RGB point-cloud HTML viewer:
-```
+
+```bash
 python -m scripts.export_pointcloud_pca \
     --mesh data/processed/meshes/00/00000014.ply \
-    --out out/pca_00000014.html
+    --out  out/pca_00000014.html
 ```
 
 ---
@@ -431,7 +511,7 @@ python -m scripts.export_pointcloud_pca \
 
 The neural embedder wraps the Hunyuan3D-2 ShapeVAE. It is genuinely optional: `embedders/hunyuan3d.py` keeps a try/except around the `hy3dgen` import and returns zeros from `embed()` if loading fails, so the rest of the system stays operational. To enable it:
 
-```
+```bash
 git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2 vendor/Hunyuan3D-2
 cd vendor/Hunyuan3D-2
 pip install -r requirements.txt
@@ -469,6 +549,7 @@ class MyEmbedder(BaseEmbedder):
 ```
 
 Then add a side-effect import to `embedders/__init__.py`:
+
 ```python
 from . import my_embedder  # noqa: F401
 ```
@@ -477,7 +558,7 @@ After that, `EmbedderRegistry.get("my_embedder")` works everywhere, `scripts/bui
 
 ---
 
-## Refactor changelog (what changed from the v1 codebase)
+## Refactor changelog
 
 Documented here because half the design decisions only make sense in contrast to what came before.
 
@@ -487,15 +568,11 @@ Documented here because half the design decisions only make sense in contrast to
 
 **`api/main.py` is ~80 lines shorter.** All four "load mesh / normalise / look up by id" helpers collapsed into `common.mesh_io` + `common.normalize` + `common.db`.
 
-**Hard deps stay hard deps.** `joblib`, `fpsample`, `numba`, `faiss`, `tqdm`, and `umap-learn` (when needed) are listed in `pyproject.toml` and imported directly with no try/except guard. Earlier versions kept a ~250-line pure-numpy fallback for `_compute_face_voxels` and `_rasterize_edges`; that's gone, with `NUMBA_DISABLE_JIT=1` as the supported debug knob. Only `hy3dgen` keeps a graceful-degrade path because it isn't installable from PyPI.
-
 **React: five `<Canvas>` blocks collapsed into one `<MeshCanvas>`.** Three lighting presets, an optional `children` slot for the voxel grid, optional camera sync, optional row-major 4x4. Saves ~150 LOC across the UI.
 
 **`useFeatureData`.** One hook replaces two near-identical fetch effects; `App.jsx` shrinks from ~1100 lines to ~350.
 
 **External `styles.css`.** The ~250-line inline `<style>` block lifted out of `App.jsx` so it stops dirtying React diffs.
-
-The Python migration is line-for-line faithful to the original logic. The React layer in this archive is a reconstruction following the agreed structure (the original `App.jsx` source was unavailable when the refactor archive was built); component contracts and prop shapes match what the refactored API expects, but pixel-level styling and niche interactions should be diffed against the original before relying on them.
 
 ---
 
