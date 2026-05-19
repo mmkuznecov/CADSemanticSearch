@@ -17,28 +17,35 @@ This is a drop-in for the API — point DB_PATH and PROCESSED_DIR at
 
 Usage
 ─────
-    pip install huggingface_hub tqdm
-    huggingface-cli login                       # if the repo is private
+    # First run (downloads + unpacks):
+    docker compose run --rm pull
 
-    python -m scripts.pull_from_hf \\
-        --repo mmkuznecov/cad-search-50k \\
-        --dst  data
+    # Resume an interrupted run (skip re-download, continue unpacking):
+    docker compose run --rm pull --skip-download
 
-    # Re-unpack without re-downloading (e.g. you tweaked logic):
-    python -m scripts.pull_from_hf --repo mmkuznecov/cad-search-50k \\
-        --dst data --skip-download
+    # Keep the shards on disk (debugging):
+    docker compose run --rm pull --keep-shards
 
-    # Keep the shards on disk (debugging / repeated unpack):
-    python -m scripts.pull_from_hf --repo mmkuznecov/cad-search-50k \\
-        --dst data --keep-shards
+Disk usage notes
+────────────────
+By default the script:
+  1. Downloads shards to {dst}/shards/
+  2. Deletes {dst}/.cache/ (HF tracking metadata) immediately after download
+  3. Extracts each shard, then deletes it before moving to the next
+     → peak extra usage = ~1 shard (~1 GB), not the full 70 GB
+
+If interrupted, re-run with --skip-download. Progress is tracked in
+{dst}/.unpack_progress.json — already-extracted shards are skipped.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tarfile
 from pathlib import Path
@@ -47,11 +54,12 @@ from tqdm import tqdm
 
 log = logging.getLogger(__name__)
 
-
-# Extensions we know how to route. Everything else in a tar gets logged
-# and skipped rather than silently dropped.
+# Extensions we know how to route.
 _MESH_EXTS = {"ply", "obj", "stl"}
 _PC_EXTS = {"npy"}
+
+# Name of the per-shard progress file written inside dst/.
+_PROGRESS_FILE = ".unpack_progress.json"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -62,11 +70,9 @@ _PC_EXTS = {"npy"}
 def download(repo: str, dst: Path, token: str | None) -> None:
     """Snapshot the full repo into dst/.
 
-    Uses local_dir so files land directly at dst/ rather than going
-    through HF's central cache (we want a self-contained, portable
-    directory). snapshot_download is resumable — re-running with the
-    same dst picks up partially-downloaded files via HF's metadata
-    cache inside dst/.cache/.
+    snapshot_download is resumable — re-running with the same dst
+    picks up where it left off via HF's metadata cache inside dst/.cache/.
+    We delete that cache immediately after download completes (step below).
     """
     from huggingface_hub import snapshot_download
 
@@ -77,6 +83,52 @@ def download(repo: str, dst: Path, token: str | None) -> None:
         local_dir=str(dst),
         token=token,
     )
+    _clean_hf_cache(dst)
+
+
+def _clean_hf_cache(dst: Path) -> None:
+    """Remove HF's download-tracking cache stored inside local_dir.
+
+    snapshot_download writes .cache/ next to the downloaded files.
+    It's only needed while downloading; once complete it's pure waste.
+    """
+    hf_cache = dst / ".cache"
+    if hf_cache.exists():
+        try:
+            size_mb = (
+                sum(f.stat().st_size for f in hf_cache.rglob("*") if f.is_file()) / 1e6
+            )
+            shutil.rmtree(hf_cache)
+            log.info(f"Removed .cache/ ({size_mb:.0f} MB freed)")
+        except Exception as e:
+            log.warning(f"Could not remove .cache/: {e}")
+
+
+# ─────────────────────────────────────────────────────────────
+# Progress tracking
+# ─────────────────────────────────────────────────────────────
+
+
+def _load_progress(dst: Path) -> set[str]:
+    """Return the set of shard filenames already successfully extracted."""
+    p = dst / _PROGRESS_FILE
+    if not p.exists():
+        return set()
+    try:
+        return set(json.loads(p.read_text()))
+    except Exception:
+        return set()
+
+
+def _save_progress(dst: Path, done: set[str]) -> None:
+    """Persist the set of completed shard names to disk."""
+    (dst / _PROGRESS_FILE).write_text(json.dumps(sorted(done), indent=2))
+
+
+def _clear_progress(dst: Path) -> None:
+    p = dst / _PROGRESS_FILE
+    if p.exists():
+        p.unlink()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -85,10 +137,9 @@ def download(repo: str, dst: Path, token: str | None) -> None:
 
 
 def _route(model_id: str, ext: str, processed: Path) -> Path | None:
-    """Decide where a tar member should end up on disk.
+    """Decide where a tar member should land.
 
-    Sharding mirrors dataset/processor.py and scripts/sample_dataset.py:
-    two-char prefix of the model_id.
+    Sharding: two-char prefix of model_id, matching data/processed/meshes/.
     """
     shard = model_id[:2]
     if ext in _MESH_EXTS:
@@ -98,8 +149,16 @@ def _route(model_id: str, ext: str, processed: Path) -> Path | None:
     return None
 
 
-def unpack_shards(shards_dir: Path, processed: Path) -> tuple[int, int]:
-    """Extract every tar in shards_dir into processed/.
+def unpack_shards(
+    shards_dir: Path,
+    processed: Path,
+    dst: Path,
+    keep_shards: bool,
+) -> tuple[int, int]:
+    """Extract every tar shard, tracking progress so restarts resume cleanly.
+
+    Each shard is deleted immediately after successful extraction (unless
+    --keep-shards). This keeps peak extra disk usage to ~1 shard at a time.
 
     Returns (files_extracted, distinct_model_ids).
     """
@@ -108,45 +167,161 @@ def unpack_shards(shards_dir: Path, processed: Path) -> tuple[int, int]:
         log.error(f"No shards found in {shards_dir}")
         return 0, 0
 
-    total_size = sum(p.stat().st_size for p in tars)
-    log.info(f"Unpacking {len(tars)} shard(s), {total_size / 1e9:.2f} GB on disk")
+    # Resume: skip shards we already finished.
+    done = _load_progress(dst)
+    pending = [t for t in tars if t.name not in done]
+
+    if done:
+        log.info(
+            f"Resuming: {len(done)} shard(s) already extracted, "
+            f"{len(pending)} remaining"
+        )
+    else:
+        log.info(f"Starting fresh: {len(tars)} shard(s) to unpack")
+
+    if not pending:
+        log.info("All shards already extracted.")
+        return 0, 0
+
+    pending_size = sum(p.stat().st_size for p in pending)
+    log.info(f"Unpacking {len(pending)} shard(s), {pending_size / 1e9:.2f} GB")
 
     n_files = 0
     n_skipped = 0
     seen: set[str] = set()
+    n_errors = 0
 
-    for tar_path in tqdm(tars, unit="shard", desc="shards"):
-        with tarfile.open(tar_path, "r") as tar:
-            for member in tar:
-                if not member.isfile():
-                    continue
-                base = os.path.basename(member.name)
-                # WebDataset entries are flat: "00012345.ply" / "00012345.npy"
-                if "." not in base:
-                    n_skipped += 1
-                    continue
-                model_id, _, ext = base.partition(".")
-                ext = ext.lower()
-                dst = _route(model_id, ext, processed)
-                if dst is None:
-                    log.debug(f"  unknown extension, skipped: {base}")
-                    n_skipped += 1
-                    continue
+    for tar_path in tqdm(pending, unit="shard", desc="shards"):
+        shard_files = 0
+        shard_seen: set[str] = set()
+        shard_ok = True
 
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                src = tar.extractfile(member)
-                if src is None:
-                    n_skipped += 1
-                    continue
-                with open(dst, "wb") as out:
-                    shutil.copyfileobj(src, out, length=1 << 20)
+        try:
+            with tarfile.open(tar_path, "r") as tar:
+                for member in tar:
+                    if not member.isfile():
+                        continue
+                    base = os.path.basename(member.name)
+                    if "." not in base:
+                        n_skipped += 1
+                        continue
+                    model_id, _, ext = base.partition(".")
+                    ext = ext.lower()
+                    dst_path = _route(model_id, ext, processed)
+                    if dst_path is None:
+                        log.debug(f"  unknown extension, skipped: {base}")
+                        n_skipped += 1
+                        continue
 
-                seen.add(model_id)
-                n_files += 1
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    src = tar.extractfile(member)
+                    if src is None:
+                        n_skipped += 1
+                        continue
+                    with open(dst_path, "wb") as out:
+                        shutil.copyfileobj(src, out, length=1 << 20)
+
+                    shard_seen.add(model_id)
+                    shard_files += 1
+
+        except OSError as e:
+            log.error(f"OSError extracting {tar_path.name}: {e}")
+            log.error(
+                "  Likely out of disk space. Free up space and re-run with "
+                "--skip-download to resume from this shard."
+            )
+            shard_ok = False
+            n_errors += 1
+        except Exception as e:
+            log.error(f"Failed to extract {tar_path.name}: {e}")
+            shard_ok = False
+            n_errors += 1
+
+        if shard_ok:
+            seen.update(shard_seen)
+            n_files += shard_files
+            done.add(tar_path.name)
+            _save_progress(dst, done)  # persist before deleting shard
+            if not keep_shards:
+                try:
+                    tar_path.unlink()
+                    log.debug(f"Deleted {tar_path.name}")
+                except Exception as e:
+                    log.warning(f"Could not delete {tar_path.name}: {e}")
+        else:
+            # Stop immediately — further extraction will likely also fail
+            # (e.g. disk full), and the progress file lets the user resume.
+            log.error(
+                f"Stopping after {n_errors} error(s). "
+                f"Progress saved — re-run with --skip-download to resume."
+            )
+            break
 
     if n_skipped:
-        log.warning(f"Skipped {n_skipped} tar member(s) with unknown shape")
+        log.warning(f"Skipped {n_skipped} tar member(s) with unrecognised extension")
+
     return n_files, len(seen)
+
+
+# ─────────────────────────────────────────────────────────────
+# Layout verification
+# ─────────────────────────────────────────────────────────────
+
+
+def verify_layout(dst: Path) -> list[str]:
+    """Check expected files are present and non-empty.
+
+    Returns a list of problem strings; empty list = all good.
+    """
+    problems: list[str] = []
+
+    # catalogue.db
+    db = dst / "catalogue.db"
+    if not db.exists():
+        problems.append("catalogue.db is missing")
+    else:
+        try:
+            conn = sqlite3.connect(str(db))
+            n_models = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
+            conn.close()
+            log.info(f"catalogue.db  : {n_models:,} models")
+            if n_models == 0:
+                problems.append("catalogue.db has 0 models")
+        except Exception as e:
+            problems.append(f"catalogue.db unreadable: {e}")
+
+    # index/
+    index_dir = dst / "index"
+    if not index_dir.is_dir():
+        problems.append("index/ directory is missing")
+    else:
+        faiss_files = list(index_dir.glob("*.faiss"))
+        if not faiss_files:
+            problems.append("index/ has no .faiss files")
+        else:
+            log.info(f"index/        : {len(faiss_files)} embedder index(es)")
+
+    # processed/meshes/
+    meshes_dir = dst / "processed" / "meshes"
+    if not meshes_dir.is_dir():
+        problems.append("processed/meshes/ is missing")
+    else:
+        n_meshes = sum(
+            1
+            for _ in meshes_dir.rglob("*")
+            if _.suffix.lower() in {".ply", ".stl", ".obj"}
+        )
+        log.info(f"processed/meshes/: {n_meshes:,} mesh files")
+        if n_meshes == 0:
+            problems.append("processed/meshes/ is empty")
+
+    # processed/pointclouds/ (optional but worth reporting)
+    pc_dir = dst / "processed" / "pointclouds"
+    if pc_dir.is_dir():
+        n_pc = sum(1 for _ in pc_dir.rglob("*.npy"))
+        log.info(f"processed/pointclouds/: {n_pc:,} .npy files")
+
+    return problems
 
 
 # ─────────────────────────────────────────────────────────────
@@ -179,19 +354,19 @@ def main() -> int:
     p.add_argument(
         "--skip-download",
         action="store_true",
-        help="Skip the download step; just unpack what's already in --dst",
+        help="Skip the download step; resume unpacking from what's already in --dst",
     )
     p.add_argument(
         "--keep-shards",
         action="store_true",
-        help="Don't delete the shards/ directory after unpacking",
+        help="Don't delete tar shards after extraction (uses ~2x disk space)",
     )
     args = p.parse_args()
 
     dst = args.dst.resolve()
-    token = args.token or os.getenv("HF_TOKEN")
+    token = args.token or os.getenv("HF_TOKEN") or None
 
-    # ── Download.
+    # ── Download ────────────────────────────────────────────
     if not args.skip_download:
         dst.mkdir(parents=True, exist_ok=True)
         try:
@@ -200,35 +375,76 @@ def main() -> int:
             log.error(f"Download failed: {e}")
             return 1
     else:
-        log.info(f"--skip-download: looking for shards in {dst}")
+        log.info(f"--skip-download: working with existing contents of {dst}")
         if not dst.exists():
             log.error(f"{dst} does not exist")
             return 2
+        # Still clean any leftover cache if present.
+        _clean_hf_cache(dst)
 
-    # ── Sanity check what landed.
+    # ── Sanity-check shards dir ─────────────────────────────
     shards_dir = dst / "shards"
-    processed_dir = dst / "processed"
     if not shards_dir.is_dir():
+        # If all shards were already extracted+deleted there's nothing to do.
+        progress = _load_progress(dst)
+        if progress:
+            log.info(
+                f"shards/ not found but progress file lists {len(progress)} "
+                f"completed shard(s) — assuming extraction already finished."
+            )
+        else:
+            log.error(
+                f"No shards/ directory at {shards_dir}\n"
+                f"  Did the upload actually use WebDataset packing?"
+            )
+            return 1
+
+    # ── Unpack ──────────────────────────────────────────────
+    if shards_dir.is_dir():
+        processed_dir = dst / "processed"
+        n_files, n_models = unpack_shards(
+            shards_dir,
+            processed_dir,
+            dst,
+            keep_shards=args.keep_shards,
+        )
+
+        if n_files == 0 and not _load_progress(dst):
+            log.error("No files extracted — something is off with the shards.")
+            return 1
+
+        if n_files > 0:
+            log.info(
+                f"Extracted {n_files:,} file(s) for {n_models:,} distinct model(s)"
+            )
+
+        # Remove empty shards dir if all shards were deleted.
+        if not args.keep_shards and shards_dir.is_dir():
+            try:
+                remaining = list(shards_dir.glob("cad-*.tar"))
+                if not remaining:
+                    shards_dir.rmdir()
+            except Exception:
+                pass
+
+    # ── Verify layout ───────────────────────────────────────
+    log.info("")
+    log.info("Verifying layout …")
+    problems = verify_layout(dst)
+
+    if problems:
+        log.error("Layout verification FAILED:")
+        for prob in problems:
+            log.error(f"  • {prob}")
         log.error(
-            f"No shards/ directory at {shards_dir}\n"
-            f"  Did the upload actually use WebDataset packing?"
+            "Re-run with --skip-download to resume extraction, " "or check disk space."
         )
         return 1
 
-    # ── Unpack.
-    n_files, n_models = unpack_shards(shards_dir, processed_dir)
-    if n_files == 0:
-        log.error("No files extracted — something is off with the shards.")
-        return 1
-    log.info(f"Extracted {n_files} file(s) for {n_models} distinct model(s)")
+    # Clean up progress file on successful completion.
+    _clear_progress(dst)
 
-    # ── Cleanup the redundant shards.
-    if not args.keep_shards:
-        size = sum(p.stat().st_size for p in shards_dir.rglob("*") if p.is_file())
-        log.info(f"Removing shards/ ({size / 1e9:.2f} GB)")
-        shutil.rmtree(shards_dir)
-
-    # ── Summary.
+    # ── Summary ─────────────────────────────────────────────
     log.info("")
     log.info(f"Done. Layout at {dst}:")
     for entry in sorted(dst.iterdir()):
@@ -238,12 +454,8 @@ def main() -> int:
         log.info(f"  {kind}  {entry.name}")
 
     log.info("")
-    log.info("Point the API at this directory:")
-    log.info(f"  export DB_PATH={dst}/catalogue.db")
-    log.info(f"  export PROCESSED_DIR={dst}/processed")
-    log.info(f"  export INDEX_DIR={dst}/index")
-    log.info(f"  export POINTCLOUDS_DIR={dst}/processed/pointclouds")
-    log.info(f"  uvicorn api.main:app --host 0.0.0.0 --port 8000")
+    log.info("Start the stack:")
+    log.info("  docker compose up")
     return 0
 
 

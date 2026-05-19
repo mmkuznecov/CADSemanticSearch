@@ -36,6 +36,8 @@ dependencies = [
 
   # ── alignment (FPS)
   "fpsample>=0.3",
+  "huggingface_hub>=0.24",
+  "webdataset>=0.2"
 ]
 
 [project.optional-dependencies]
