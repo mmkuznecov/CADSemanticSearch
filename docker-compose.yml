@@ -1,0 +1,37 @@
+services:
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+
+  ui:
+    build:
+      context: ./ui
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+  tools:
+    build: .
+    profiles: ["tools"]
+    volumes:
+      - ./data:/app/data
+    entrypoint: ["python"]
+
+  pull:
+    build: .
+    profiles: ["pull"]
+    volumes:
+      - ./data:/app/data
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    entrypoint: ["python", "-m", "scripts.pull_from_hf"]
+    command:
+      - --repo
+      - mmkuznecov/cad-search-50k
+      - --dst
+      - /app/data

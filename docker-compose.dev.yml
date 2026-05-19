@@ -1,0 +1,55 @@
+# Dev overlay: hot-reload for both python and the UI.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# Visit the UI on http://localhost:5173 (Vite dev server). The API is
+# still on http://localhost:8000.
+
+services:
+
+  api:
+    # NOTE: compose REPLACES list-valued keys across overlay files (it
+    # does not merge them), so we have to re-list ./data:/app/data here
+    # alongside the source bind-mounts — otherwise the dev container
+    # would have no /app/data.
+    volumes:
+      - ./data:/app/data
+      - ./api:/app/api
+      - ./common:/app/common
+      - ./dataset:/app/dataset
+      - ./embedders:/app/embedders
+      - ./indexer:/app/indexer
+      - ./scripts:/app/scripts
+    command:
+      - uvicorn
+      - api.main:app
+      - --host=0.0.0.0
+      - --port=8000
+      - --reload
+
+  # Replace the nginx-serving UI with Vite's dev server. Same compose
+  # service name so `depends_on: api` is unaffected.
+  ui:
+    image: node:20-alpine
+    working_dir: /ui
+    volumes:
+      - ./ui:/ui
+      # Anonymous volume so the host's missing/outdated node_modules
+      # doesn't shadow the container's install.
+      - /ui/node_modules
+    environment:
+      VITE_API_PROXY: http://api:8000
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+    ports:
+      - "5173:5173"
+
+  tools:
+    # Same source-bind strategy so pipeline scripts pick up edits too.
+    volumes:
+      - ./data:/app/data
+      - ./api:/app/api
+      - ./common:/app/common
+      - ./dataset:/app/dataset
+      - ./embedders:/app/embedders
+      - ./indexer:/app/indexer
+      - ./scripts:/app/scripts

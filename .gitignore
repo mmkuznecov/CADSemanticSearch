@@ -180,7 +180,7 @@ yarn-error.log*
 package-lock.json
 
 # Dataset & model data
-data/
+data*/
 *.7z
 *.zip
 *.tar.gz
@@ -200,3 +200,10 @@ data/
 Thumbs.db
 *.swp
 *.swo
+
+uv.lock
+
+.env.production
+
+temp/
+prompt.txt

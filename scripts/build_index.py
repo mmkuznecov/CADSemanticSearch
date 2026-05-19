@@ -1,176 +1,260 @@
 """
-Build FAISS search indices from processed meshes.
-Run this after processor.py to make the search API work.
+scripts/build_index.py
+─────────────────────────────────────────────────────────────
+Build FAISS indices for all processed meshes.
 
-Usage:
-    python scripts/build_index.py
-    python scripts/build_index.py --workers 8 --batch 64
+  python -m scripts.build_index --embedders yarotsky minkowski shape_dist
+
+Parallelism: --workers N (joblib loky). Some neural embedders (Hunyuan3D)
+hold large GPU/CPU resources and must stay single-threaded; they're
+auto-detected via `_SEQUENTIAL_ONLY_EMBEDDERS` and forced to n_jobs=1.
+
+The actual chunking + loky scaffolding lives in `common.parallel`.
 """
+
+from __future__ import annotations
 
 import argparse
 import logging
-import os
-import sqlite3
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
-import trimesh
-from tqdm import tqdm
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-)
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+sys.path.insert(0, _PROJECT_ROOT)
+
+# `import embedders` registers everything (physics + hunyuan3d).
+import embedders  # noqa: F401
+from common import db as catalog_db
+from common.mesh_io import load_mesh
+from common.parallel import chunked, ensure_path, run_chunks
+from embedders.base import EmbedderRegistry
+from indexer import CADIndex
+
 log = logging.getLogger(__name__)
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-# ── import embedders (registers them on import) ───────────────
-from embedders.physics import (  # noqa: F401
-    GlobalGeometricEmbedder,
-    ShapeDistributionEmbedder,
-    MinkowskiFunctionalEmbedder,
-)
-from embedders.base import EmbedderRegistry
-from indexer.faiss_index import CADIndex
+# Embedders that must run sequentially (heavy GPU model or single-threaded
+# inference). Build with --workers 1 implicitly for these.
+_SEQUENTIAL_ONLY_EMBEDDERS = {"hunyuan3d"}
 
 
-def load_mesh(path: Path) -> trimesh.Trimesh | None:
+# ─────────────────────────────────────────────────────────────
+# Worker  (top-level so joblib/loky can pickle it)
+# ─────────────────────────────────────────────────────────────
+
+
+def _embed_chunk(chunk, embedder_name: str, project_root: str):
+    """Embed a chunk of (model_id, mesh_path_str) tuples.
+
+    Returns list of (model_id, vector_or_None). Failures yield None.
+    """
+    ensure_path(project_root)
+
+    import embedders as _embedders  # noqa: F401  (registers in worker)
+    from common.mesh_io import load_mesh as _load_mesh
+    from embedders.base import EmbedderRegistry as _Reg
+
     try:
-        m = trimesh.load(str(path), force="mesh", process=False)
-        if isinstance(m, trimesh.Scene):
-            m = trimesh.util.concatenate(list(m.geometry.values()))
-        return m if isinstance(m, trimesh.Trimesh) and len(m.faces) > 0 else None
+        emb = _Reg.get(embedder_name)
     except Exception:
-        return None
+        return [(mid, None) for mid, _ in chunk]
 
-
-def iter_meshes(processed_dir: Path, db_path: Path, skip_ids: set[str]):
-    """Yield (model_id, mesh) from the catalogue, skipping already-indexed."""
-    conn = sqlite3.connect(str(db_path))
-    rows = conn.execute(
-        "SELECT model_id, mesh_path FROM models WHERE mesh_path != ''"
-    ).fetchall()
-    conn.close()
-
-    for model_id, mesh_path in rows:
-        if model_id in skip_ids:
+    out = []
+    for model_id, mesh_path_str in chunk:
+        mesh = _load_mesh(mesh_path_str)
+        if mesh is None:
+            out.append((model_id, None))
             continue
-        full = processed_dir / mesh_path
-        if not full.exists():
-            continue
-        yield model_id, full
+        try:
+            vec = emb.embed(mesh).astype(np.float32)
+            out.append((model_id, vec))
+        except Exception:
+            out.append((model_id, None))
+    return out
+
+
+# ─────────────────────────────────────────────────────────────
+# Per-embedder driver
+# ─────────────────────────────────────────────────────────────
+
+
+def build_one_embedder(
+    emb,
+    pairs: list[tuple[str, Path]],
+    index: CADIndex,
+    batch_size: int,
+    n_jobs: int,
+    chunk_size: int,
+) -> tuple[int, int]:
+    """Drive build for one embedder; returns (ok, fail) counts.
+
+    Vectors are buffered up to `batch_size` and then handed to FAISS
+    via `index.add_vectors` so we don't re-allocate on every result.
+    """
+    ok = 0
+    fail = 0
+    batch_ids: list[str] = []
+    batch_vecs: list[np.ndarray] = []
+
+    def _flush():
+        if batch_ids:
+            index.add_vectors(emb.name, batch_ids, np.stack(batch_vecs))
+            batch_ids.clear()
+            batch_vecs.clear()
+
+    def _record(item):
+        nonlocal ok, fail
+        mid, vec = item
+        if vec is not None:
+            batch_ids.append(mid)
+            batch_vecs.append(vec)
+            ok += 1
+            if len(batch_ids) >= batch_size:
+                _flush()
+        else:
+            fail += 1
+
+    force_seq = emb.name in _SEQUENTIAL_ONLY_EMBEDDERS or n_jobs == 1
+    if force_seq and emb.name in _SEQUENTIAL_ONLY_EMBEDDERS and n_jobs != 1:
+        log.info(f"  [{emb.name}] neural embedder — forcing single-threaded mode")
+
+    chunks_str = list(
+        chunked(
+            [(mid, str(p)) for mid, p in pairs],
+            chunk_size,
+        )
+    )
+    run_chunks(
+        chunks_str,
+        _embed_chunk,
+        emb.name,
+        _PROJECT_ROOT,
+        n_jobs=1 if force_seq else n_jobs,
+        desc=f"  {emb.name}",
+        unit="mesh",
+        on_result=_record,
+    )
+
+    _flush()
+    return ok, fail
+
+
+# ─────────────────────────────────────────────────────────────
+# Discover meshes from catalogue
+# ─────────────────────────────────────────────────────────────
+
+
+def discover_meshes(
+    db_path: Path,
+    processed_dir: Path,
+    limit: int | None = None,
+) -> list[tuple[str, Path]]:
+    pairs_raw = catalog_db.list_indexable_models(db_path)
+    out: list[tuple[str, Path]] = []
+    for mid, rel in pairs_raw:
+        full = processed_dir / rel
+        if full.exists():
+            out.append((mid, full))
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+# ─────────────────────────────────────────────────────────────
+# CLI
+# ─────────────────────────────────────────────────────────────
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build FAISS search indices")
-    ap.add_argument("--processed", type=Path, default=Path("data/processed"))
-    ap.add_argument("--index", type=Path, default=Path("data/index"))
-    ap.add_argument("--db", type=Path, default=Path("data/catalogue.db"))
-    ap.add_argument(
-        "--batch",
-        type=int,
-        default=128,
-        help="Meshes per index-add batch (default: 128)",
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
     )
-    ap.add_argument(
+
+    parser = argparse.ArgumentParser(description="Build FAISS indices")
+    parser.add_argument("--db", default="data/catalogue.db")
+    parser.add_argument("--processed", default="data/processed")
+    parser.add_argument("--index-dir", default="data/index")
+    parser.add_argument(
         "--embedders",
         nargs="+",
-        default=["global_geom", "shape_dist", "minkowski"],
-        help="Which embedders to run",
+        default=None,
+        help="Embedders to build (default: all registered)",
     )
-    ap.add_argument(
-        "--limit",
+    parser.add_argument(
+        "--limit", type=int, default=None, help="Only process this many meshes"
+    )
+    parser.add_argument(
+        "--batch-size",
         type=int,
-        default=0,
-        help="Max models to index (0=all, useful for quick smoke-test)",
+        default=128,
+        help="Vectors per add_vectors() call (memory tradeoff)",
     )
-    args = ap.parse_args()
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel workers per embedder (default 1; 'auto' = -1 in joblib)",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=64,
+        help="Meshes per worker chunk (smaller = better load balancing)",
+    )
+    args = parser.parse_args()
 
-    if not args.db.exists():
-        log.error(f"DB not found: {args.db}")
-        sys.exit(1)
+    if args.embedders is None:
+        args.embedders = EmbedderRegistry.list()
 
-    # ── load index, find what's already done ──────────────────
-    index = CADIndex(args.index, args.db)
+    db_path = Path(args.db)
+    processed_dir = Path(args.processed)
+    index_dir = Path(args.index_dir)
+    index_dir.mkdir(parents=True, exist_ok=True)
+
+    pairs = discover_meshes(db_path, processed_dir, limit=args.limit)
+    log.info(f"Found {len(pairs)} indexable meshes")
+    if not pairs:
+        log.warning("Nothing to index — exiting.")
+        return
+
+    index = CADIndex(index_dir, db_path)
     index.load_all()
 
-    # ── instantiate embedders ─────────────────────────────────
-    embedders = []
-    for name in args.embedders:
+    for emb_name in args.embedders:
         try:
-            emb = EmbedderRegistry.get(name)
-            embedders.append(emb)
-            log.info(f"  Embedder: {name}  dim={emb.dim}")
-        except KeyError:
-            log.warning(f"  Embedder '{name}' not found, skipping")
-
-    if not embedders:
-        log.error("No embedders available. Aborting.")
-        sys.exit(1)
-
-    # ── process each embedder ─────────────────────────────────
-    for emb in embedders:
-        existing = set(index._id_maps.get(emb.name, []))
-        log.info(f"\n{'─'*50}")
-        log.info(f"Embedder: {emb.name}  ({len(existing)} already indexed)")
-
-        pairs = list(iter_meshes(args.processed, args.db, existing))
-        if args.limit > 0:
-            pairs = pairs[: args.limit]
-
-        if not pairs:
-            log.info("  Nothing new to index.")
+            emb = EmbedderRegistry.get(emb_name)
+        except KeyError as e:
+            log.warning(f"Skipping unknown embedder: {e}")
             continue
 
-        log.info(f"  {len(pairs)} meshes to embed")
-        t0 = time.perf_counter()
+        # Skip models already in this index
+        existing = set(index._id_maps.get(emb_name, []))
+        todo = [(mid, p) for mid, p in pairs if mid not in existing]
+        log.info(f"[{emb_name}] {len(todo)} to build, {len(existing)} already indexed")
+        if not todo:
+            continue
 
-        batch_ids: list[str] = []
-        batch_vecs: list[np.ndarray] = []
-        ok = 0
-        fail = 0
-
-        pbar = tqdm(pairs, desc=f"  {emb.name}", unit="mesh")
-        for model_id, mesh_path in pbar:
-            mesh = load_mesh(mesh_path)
-            if mesh is None:
-                fail += 1
-                continue
-            try:
-                vec = emb.embed(mesh).astype(np.float32)
-                batch_ids.append(model_id)
-                batch_vecs.append(vec)
-                ok += 1
-            except Exception as e:
-                log.debug(f"  embed failed {model_id}: {e}")
-                fail += 1
-
-            if len(batch_ids) >= args.batch:
-                index.add_vectors(emb.name, batch_ids, np.stack(batch_vecs))
-                batch_ids.clear()
-                batch_vecs.clear()
-
-            pbar.set_postfix(ok=ok, fail=fail)
-
-        # flush remaining
-        if batch_ids:
-            index.add_vectors(emb.name, batch_ids, np.stack(batch_vecs))
-
-        index.save(emb.name)
-        elapsed = time.perf_counter() - t0
-        log.info(
-            f"  Done: {ok} indexed, {fail} failed  "
-            f"({elapsed:.1f}s, {ok/max(elapsed,1):.0f} mesh/s)"
+        ok, fail = build_one_embedder(
+            emb,
+            todo,
+            index,
+            batch_size=args.batch_size,
+            n_jobs=args.workers,
+            chunk_size=args.chunk_size,
         )
+        log.info(f"[{emb_name}] done: {ok} ok, {fail} failed")
+        index.save(emb_name)
 
-    log.info(f"\n{'='*50}")
-    log.info(f"Index stats: {index.stats()}")
-    log.info(f"{'='*50}")
+    log.info("All done.")
+    log.info(f"Final index stats: {index.stats()}")
 
 
 if __name__ == "__main__":
+    # joblib loky needs freeze_support() on Windows/macOS
+    from multiprocessing import freeze_support
+
+    freeze_support()
     main()
