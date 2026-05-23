@@ -4,6 +4,10 @@ Semantic search over CAD models. Upload a mesh and get back visually-similar par
 
 Built against the ABC dataset (Koch et al., 2019; ~1M parametric CAD models).
 
+<p align="center">
+  <img src="figures/project_scheme.png" alt="CADFind system architecture" width="100%">
+</p>
+
 ---
 
 ## Quick start
@@ -186,6 +190,9 @@ cad-search/
         SplitMeshViewer.jsx     Two synchronised MeshCanvas panes.
         SplitFeatureViewer.jsx  Two synchronised FeatureMapView panes.
 
+  figures/
+    project_scheme.png          System architecture diagram (shown above).
+
   pyproject.toml
   .gitignore
   README.md
@@ -194,6 +201,8 @@ cad-search/
 ---
 
 ## How the pieces fit together
+
+The architecture diagram above shows the full pipeline at a glance: meshes flow from the ABC archive through the dataset processor into the sharded mesh store and catalogue DB; each registered embedder produces a vector for every mesh, which lands in its own FAISS index; at query time the React UI uploads a mesh, the API embeds it with the same pipeline and runs fused FAISS search across all per-embedder indices, returning ranked hits with optional rigid alignment.
 
 A query flows through the system end-to-end:
 
@@ -287,18 +296,76 @@ To disable JIT for debugging, set `NUMBA_DISABLE_JIT=1` — `@njit` becomes a no
 
 ## HTTP API
 
-Defaults are read from environment variables (see "Configuration" below).
+The API is a FastAPI application served by uvicorn. By default it listens on `0.0.0.0:8000` and accepts requests from any origin (`CORSMiddleware` with `allow_origins=["*"]`) — fine for local use, lock that down before exposing publicly. Interactive Swagger docs are at `http://localhost:8000/docs`, OpenAPI JSON at `/openapi.json`.
+
+### Conventions
+
+- **Request bodies**: all POST endpoints take `multipart/form-data` (file + form fields). There are no JSON-body endpoints — keeps the upload path uniform with FastAPI's `UploadFile`.
+- **Response bodies**: JSON for everything except `GET /model/{id}/mesh`, which streams the raw mesh file with the appropriate `model/*` MIME type and an `X-Mesh-Format` header so the client can dispatch the right loader without sniffing.
+- **Mesh formats accepted**: PLY, STL, OBJ. The server dispatches on filename suffix via `trimesh.load`; the suffix is what makes `BytesIO`-based loading unreliable, so uploads land in a tempfile (see `common.mesh_io.load_mesh_from_bytes`).
+- **Coordinate frames** depend on the endpoint — `/search/upload` normalises with `unit_sphere`, `/features/voxelize*` with `unit_bbox`, `/align` with `for_display`. See the table in "How the pieces fit together" above.
+- **Concurrency model**: FastAPI is async-capable but every endpoint here does CPU-bound numpy/Numba/FAISS work inside the request. To serve concurrent users, run uvicorn with `--workers N` (separate processes); within one process the Numba kernels release the GIL so multithreading on the C-extension side also helps. The FAISS `IndexFlatIP` itself is thread-safe for queries.
+- **Auth**: none. The app is designed for a single-tenant local/internal deployment. Put it behind an authenticating reverse proxy for any other use.
+
+### Status codes
+
+| Code | When |
+|------|------|
+| `200` | Success. |
+| `400` | Empty upload body (no bytes read from `file`/`source_file`/`query_file`). |
+| `404` | Unknown `model_id`, no `mesh_path` row in the catalogue, or the mesh file is missing from disk. |
+| `422` | Mesh could not be parsed by trimesh (corrupt file, unknown format, empty after flattening). |
+| `500` | Internal failure — embedding raised, alignment raised, voxelisation raised. The exception message is included in the response `detail`. |
+| `503` | No FAISS index available for the requested embedder (e.g. you queried `embedder=hunyuan3d` but didn't build that index). |
+
+### Endpoint overview
+
+| Method | Path | Purpose | Request body | Response |
+|--------|------|---------|--------------|----------|
+| `GET`  | `/health` | Service status, loaded embedders, per-index size + dim, point-cloud cache stats | — | JSON status |
+| `POST` | `/search/upload` | Mesh upload → top-k similar models | `file`, `k`, `embedder` | `SearchResponse` |
+| `GET`  | `/model/{model_id}` | Catalogue metadata (vertex/face counts, area, volume, watertight flag) | path param | `ModelInfo` |
+| `GET`  | `/model/{model_id}/mesh` | Stream the raw mesh file from disk | path param | mesh bytes (`model/*`) |
+| `POST` | `/features/voxelize` | Per-voxel Yarotsky feature grid from an uploaded mesh | `file`, `resolution` | feature dict |
+| `POST` | `/features/voxelize_by_id` | Same as above but for a catalogue model | `model_id`, `resolution` | feature dict |
+| `POST` | `/align` | Rigid alignment of an uploaded source onto a catalogue target | `source_file`, `target_model_id`, `rotation_only`, `n_points`, `trimmed_ratio` | alignment result |
+| `POST` | `/feedback` | Save a comparison feedback entry (mesh + JSON metadata) | `query_file`, `metadata` | save receipt |
+| `GET`  | `/feedback` | List the N most recent feedback entries | `limit` (query) | `{count, entries}` |
 
 ### `GET /health`
-Embedder list, per-index size + dim, point-cloud cache stats.
+
+Returns service status, loaded embedder names, per-index size/dim from `CADIndex.stats()`, and a count of cached point clouds under `POINTCLOUDS_DIR`. Cheap; safe to poll.
+
+```json
+{
+  "status": "ok",
+  "embedders": ["global_geom", "shape_dist", "minkowski", "sph_harmonics", "yarotsky"],
+  "indices": {
+    "global_geom":  {"n_vectors": 50000, "dim": 16},
+    "shape_dist":   {"n_vectors": 50000, "dim": 256},
+    "minkowski":    {"n_vectors": 50000, "dim": 28},
+    "sph_harmonics":{"n_vectors": 50000, "dim": 49},
+    "yarotsky":     {"n_vectors": 50000, "dim": 112}
+  },
+  "pointclouds": {
+    "dir": "/app/data/processed/pointclouds",
+    "exists": true,
+    "n_cached": 50000
+  }
+}
+```
 
 ### `POST /search/upload`
-Form fields:
-- `file` (required): STL / PLY / OBJ upload.
-- `k` (int, default 20): number of results.
-- `embedder` (str, default `"fused"`): one of the registered embedder names, or `"fused"`.
 
-Returns:
+| Field | Type | Default | Notes |
+|-------|------|---------|-------|
+| `file` | upload | — required | PLY / STL / OBJ. Loaded via tempfile + trimesh, flattened if it's a Scene. |
+| `k` | int | `DEFAULT_K` (20) | Number of results to return. |
+| `embedder` | str | `"fused"` | One of `EmbedderRegistry.list()` or the literal `"fused"`. |
+
+Pipeline: parse → `unit_sphere` → embed → FAISS search → catalogue lookup. For `embedder=fused`, each registered embedder produces a vector independently, each FAISS index is queried for `k*5` candidates, scores are summed (per-embedder weights default to 1), and the top `k` distinct `model_id`s are returned. This is more accurate than building a single concatenated index because each per-embedder cosine stays exact instead of being diluted by the other channels' magnitudes.
+
+Response:
 ```json
 {
   "query_model_id": null,
@@ -312,18 +379,45 @@ Returns:
 }
 ```
 
+`score` is cosine similarity in `[-1, 1]`, rounded to 4 decimals — `IndexFlatIP` with L2-normalised vectors at write+query time.
+
 ### `GET /model/{model_id}`
-Catalogue metadata: n_vertices, n_faces, surface_area, volume, is_watertight.
+
+Catalogue metadata for one model. 404 if the id isn't in the `models` table.
+
+```json
+{
+  "model_id": "00000014",
+  "name": "00000014",
+  "n_vertices": 12384,
+  "n_faces": 24768,
+  "surface_area": 12.43,
+  "volume": 1.07,
+  "is_watertight": true
+}
+```
 
 ### `GET /model/{model_id}/mesh`
-Mesh file (PLY / STL / OBJ) with `X-Mesh-Format` header so the client can dispatch the right loader without sniffing.
+
+Streams the mesh file from `PROCESSED_DIR/{mesh_path}`. The `mesh_path` column in the catalogue is relative — sharded by the first two characters of `model_id` (e.g. `meshes/00/00000014.ply`).
+
+Response headers:
+
+| Header | Example | Notes |
+|--------|---------|-------|
+| `Content-Type` | `model/ply` | Picked from extension. Falls back to `application/octet-stream`. |
+| `Content-Disposition` | `attachment; filename="00000014.ply"` | FastAPI default for `FileResponse`. |
+| `X-Mesh-Format` | `ply` | Custom — UI dispatches on this rather than sniffing bytes. |
 
 ### `POST /features/voxelize`
-Form fields:
-- `file` (required): mesh upload.
-- `resolution` (int, default 16, clamped 4–32).
 
-Returns a dict suitable for `<VoxelGrid>` consumption:
+| Field | Type | Default | Notes |
+|-------|------|---------|-------|
+| `file` | upload | — required | PLY / STL / OBJ. |
+| `resolution` | int | 16 | Clamped to `[4, 32]`. |
+
+Internally normalises with `unit_bbox(margin=0.9)`, then runs `compute_voxel_feature_grid` (the Numba-JIT'd Sutherland-Hodgman clip + per-edge rasterisation described in "Voxel features"). Returns a sparse representation suitable for direct rendering by `<VoxelGrid>`:
+
 ```json
 {
   "resolution": 16,
@@ -334,24 +428,36 @@ Returns a dict suitable for `<VoxelGrid>` consumption:
   "bbox_scale": 0.243
 }
 ```
-`positions` is flat (length `3*n_voxels`); `features` has one entry per channel, each of length `n_voxels`.
+
+`positions` is a flat int array of length `3 * n_voxels` (xyz triples in `[0, resolution)`). `features` has one entry per channel, each a float array of length `n_voxels` in the same order as `positions`. `bbox_scale` is the longest bbox edge of the pre-normalisation mesh in original units — the client multiplies by this to recover real-world scale if needed.
 
 ### `POST /features/voxelize_by_id`
-Same response shape, takes `model_id` instead of `file`.
+
+Same response shape, takes `model_id` instead of `file`. Adds a `model_id` field to the response. Useful for inspecting catalogue meshes without round-tripping the mesh bytes through the browser.
 
 ### `POST /align`
-Form fields:
-- `source_file` (required): the uploaded mesh.
-- `target_model_id` (required): catalogue id to align against.
-- `rotation_only` (bool, default `False`): if true, the translation component is set so the rotation pivots around the source's vertex centroid (re-orient without moving in world space).
-- `n_points` (int, default 4096): FPS sample size per side.
-- `trimmed_ratio` (float, default 0.8): ICP correspondence keep ratio.
 
-Both meshes are first normalised through `for_display` so the returned matrix applies directly to the client-side `BufferGeometry`. Returns:
+| Field | Type | Default | Notes |
+|-------|------|---------|-------|
+| `source_file` | upload | — required | The query mesh. |
+| `target_model_id` | str | — required | Catalogue id to align onto. |
+| `rotation_only` | bool | `False` | If true, translation is set so rotation pivots around the source's vertex centroid (the source stays put in world space, only its orientation changes). |
+| `n_points` | int | 4096 | FPS sample size per side. |
+| `trimmed_ratio` | float | 0.8 | ICP correspondence keep ratio (1.0 = full ICP, no trimming). |
+
+Both meshes are first normalised through `for_display` so the returned matrix applies directly to the client-side `BufferGeometry`. Pipeline:
+
+1. FPS-sample both sides (skipped on the target side if a cached `.npy` exists in `POINTCLOUDS_DIR`).
+2. Build 4 PCA-flip candidates with `det(R) = +1` (never reflect), pick the one with smallest nearest-neighbour RMS to target.
+3. Trimmed point-to-point ICP refinement (max 80 iters, tol `1e-7`).
+4. Compose source→target affine into a 4×4 matrix.
+
 ```json
 {
   "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-  "rms_initial": 0.34, "rms_pca": 0.09, "rms_final": 0.012,
+  "rms_initial": 0.34,
+  "rms_pca": 0.09,
+  "rms_final": 0.012,
   "pca_signs": [1, -1, -1],
   "iterations": 14,
   "n_points": 4096,
@@ -359,13 +465,42 @@ Both meshes are first normalised through `for_display` so the returned matrix ap
   "source_cached": false
 }
 ```
-`matrix` is row-major. If `data/processed/pointclouds/{shard}/{model_id}.npy` exists, the target side skips live FPS sampling.
+
+`matrix` is row-major, ready to feed into `THREE.Matrix4.fromArray()`. The RMS triple (`initial → pca → final`) is the standard sanity check — `pca` should always be lower than `initial`, and `final` lower than `pca`. If `rms_final > 0.1` on display-scale (~1.8) meshes, the alignment likely failed and the matrix should be treated as untrusted.
 
 ### `POST /feedback`
-Form fields: `query_file` (upload), `metadata` (JSON string with comparison details). Writes a paired `.json` + mesh file under `data/feedback/`.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `query_file` | upload | The mesh shown in the comparison. |
+| `metadata` | str | JSON string with `comment`, `comparison: {...}`, etc. Parsed loosely — if it isn't valid JSON it's stored as `{"raw": "..."}`. |
+
+Writes `<feedback_id>.json` and `<feedback_id>_query.<ext>` to `FEEDBACK_DIR`. The JSON is enriched best-effort with `query.{n_vertices, n_faces, surface_area, is_watertight}` derived from the uploaded mesh.
+
+```json
+{
+  "feedback_id": "a1b2c3d4",
+  "timestamp": "2024-05-24T12:34:56.789",
+  "files": {"json": "data/feedback/a1b2c3d4.json", "mesh": "data/feedback/a1b2c3d4_query.stl"}
+}
+```
 
 ### `GET /feedback?limit=N`
-List the most recent feedback entries.
+
+Lists the `N` most recent entries (by `mtime`, default 50), each containing `feedback_id`, `timestamp`, `comment`, `comparison`, and `query` blocks. Unreadable JSON files are silently skipped.
+
+```json
+{
+  "count": 3,
+  "entries": [
+    {"feedback_id": "a1b2c3d4", "timestamp": "2024-05-24T12:34:56.789",
+     "comment": "Top result is a clear match",
+     "comparison": {"model_id": "00000014", "rank": 1, "score": 0.84},
+     "query": {"n_vertices": 12384, "n_faces": 24768,
+               "surface_area": 12.43, "is_watertight": true}}
+  ]
+}
+```
 
 ---
 
