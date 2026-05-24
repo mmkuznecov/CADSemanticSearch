@@ -1,9 +1,9 @@
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import FeatureMapView from "./FeatureMapView";
 
 /**
- * Two synchronised FeatureMapView panes. Same channel + resolution on
- * both sides; camera sync on by default.
+ * Two FeatureMapView panes. Same channel + resolution on both sides.
+ * Camera sync is controlled by `syncEnabled`.
  *
  * The query side can optionally apply `alignMatrix` so the voxel grids
  * line up after alignment — useful when comparing features in a common
@@ -16,13 +16,18 @@ export default function SplitFeatureViewer({
   compareGeometry = null,
   channel,
   alignMatrix = null,
-  syncEnabled = true,
+  syncEnabled = false,
   queryLoading = false,
   compareLoading = false,
 }) {
   const [sharedView, setSharedView] = useState(null);
+
+  useEffect(() => {
+    if (!syncEnabled) setSharedView(null);
+  }, [syncEnabled]);
+
   const sync = useMemo(
-    () => ({ sharedView, setSharedView, enabled: syncEnabled }),
+    () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
     [sharedView, syncEnabled]
   );
 

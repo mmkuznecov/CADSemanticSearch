@@ -1,10 +1,10 @@
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import MeshCanvas from "./MeshCanvas";
 import EmptyCanvas from "./EmptyCanvas";
 
 /**
- * Two synchronised MeshCanvas panes for side-by-side comparison.
- * Camera sync is on by default since comparison is the primary use case.
+ * Two MeshCanvas panes for side-by-side comparison.
+ * Camera sync is controlled by `syncEnabled`.
  *
  * Left pane shows `queryGeometry` (optionally transformed by `alignMatrix`).
  * Right pane shows `compareGeometry`.
@@ -13,13 +13,18 @@ export default function SplitMeshViewer({
   queryGeometry,
   compareGeometry,
   alignMatrix = null,
-  syncEnabled = true,
+  syncEnabled = false,
   leftLabel = "query",
   rightLabel = "match",
 }) {
   const [sharedView, setSharedView] = useState(null);
+
+  useEffect(() => {
+    if (!syncEnabled) setSharedView(null);
+  }, [syncEnabled]);
+
   const sync = useMemo(
-    () => ({ sharedView, setSharedView, enabled: syncEnabled }),
+    () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
     [sharedView, syncEnabled]
   );
 

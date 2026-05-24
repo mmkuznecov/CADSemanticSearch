@@ -102,7 +102,7 @@ export default function MeshCanvas({
           />
         )}
 
-        {sync && <CameraSync {...sync} />}
+        {sync?.enabled && <CameraSync {...sync} />}
       </Canvas>
     </ErrorBoundary>
   );

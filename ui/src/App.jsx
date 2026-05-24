@@ -40,7 +40,7 @@ export default function App() {
   const [alignMatrix, setAlignMatrix] = useState(null);
   const [alignInfo, setAlignInfo]     = useState(null);
   const [aligning, setAligning]       = useState(false);
-  const [rotationOnly, setRotationOnly] = useState(true);
+  const [syncModelMove, setSyncModelMove] = useState(false);
 
   // ── view modes ─────────────────────────────────────────
   const [viewMode, setViewMode]       = useState("model");    // "model" | "features"
@@ -129,7 +129,11 @@ export default function App() {
       const form = new FormData();
       form.append("source_file", queryFile);
       form.append("target_model_id", compareResult.model_id);
-      form.append("rotation_only", String(rotationOnly));
+
+      // UI "sync model move" is camera/view sync only.
+      // Keep backend mesh alignment as full rigid alignment.
+      form.append("rotation_only", "false");
+
       const resp = await fetch(`${API_BASE}/align`, {
         method: "POST", body: form,
       });
@@ -143,7 +147,7 @@ export default function App() {
     } finally {
       setAligning(false);
     }
-  }, [queryFile, compareResult, rotationOnly]);
+  }, [queryFile, compareResult]);
 
   // ── feedback ───────────────────────────────────────────
   const saveFeedback = useCallback(async () => {
@@ -158,11 +162,11 @@ export default function App() {
           target_model_id: compareResult.model_id,
           score: compareResult.score,
           embedder: searchInfo?.embedder_used,
+          sync_model_move: syncModelMove,
           align: alignInfo
             ? { rms_initial: alignInfo.rms_initial,
                 rms_final: alignInfo.rms_final,
-                iterations: alignInfo.iterations,
-                rotation_only: rotationOnly }
+                iterations: alignInfo.iterations }
             : null,
         },
       }));
@@ -176,7 +180,7 @@ export default function App() {
     } catch (e) {
       setFeedbackStatus({ error: e.message });
     }
-  }, [queryFile, compareResult, feedbackComment, searchInfo, alignInfo, rotationOnly]);
+  }, [queryFile, compareResult, feedbackComment, searchInfo, alignInfo, syncModelMove]);
 
   // Clear feedback "sent" status after a few seconds.
   useEffect(() => {
@@ -276,10 +280,10 @@ export default function App() {
               <label className="row" style={{ gap: 4 }}>
                 <input
                   type="checkbox"
-                  checked={rotationOnly}
-                  onChange={(e) => setRotationOnly(e.target.checked)}
+                  checked={syncModelMove}
+                  onChange={(e) => setSyncModelMove(e.target.checked)}
                 />
-                <span>rotation only</span>
+                <span>sync model move</span>
               </label>
               <button
                 className="primary"
@@ -394,6 +398,7 @@ export default function App() {
                 alignMatrix={alignMatrix}
                 leftLabel={`query · ${queryFile?.name ?? ""}`}
                 rightLabel={`match · ${compareResult.model_id}`}
+                syncEnabled={syncModelMove}
               />
             ) : (
               <SplitFeatureViewer
@@ -405,6 +410,7 @@ export default function App() {
                 alignMatrix={alignMatrix}
                 queryLoading={featQuery.loading}
                 compareLoading={featCompare.loading}
+                syncEnabled={syncModelMove}
               />
             )
           ) : viewMode === "model" ? (
