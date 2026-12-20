@@ -651,9 +651,43 @@ em {
   width: 100%;
   margin-bottom: 13px;
 }
-.diagram img {
+.routes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px;
+}
+.routes p {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+.diagram {
+  overflow-x: auto;
+}
+.diagram object {
   width: 100%;
+  aspect-ratio: 1801 / 1211;
   display: block;
+  pointer-events: none;
+}
+.diagram.zoom object {
+  width: max(135%, 1250px);
+}
+@media (max-width: 630px) {
+  .title .diagram-actions .subtle {
+    font-size: 13px;
+    gap: 6px;
+  }
+  .routes .tabs {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    width: 100%;
+  }
+  .routes .primary {
+    width: 100%;
+  }
 }
 .compare {
   grid-template-columns: minmax(0, 2.3fr) minmax(345px, 1fr);

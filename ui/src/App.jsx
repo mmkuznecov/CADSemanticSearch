@@ -18,7 +18,6 @@ import {
   Shapes,
   Upload,
   X,
-  ArrowUpRight,
   LoaderCircle,
   Clock3,
   ScanLine,
@@ -30,6 +29,7 @@ import useFeatureData from "./hooks/useFeatureData";
 import MeshCanvas from "./components/MeshCanvas";
 import FeatureControls from "./components/FeatureControls";
 import FeatureMapView from "./components/FeatureMapView";
+import Architecture from "./components/Architecture";
 import Compare from "./components/Compare";
 import ResultCard, { Preview } from "./components/ResultCard";
 
@@ -110,8 +110,11 @@ function Catalog({ choose }) {
   );
 }
 
+function pageFromHash() {
+  return window.location.hash === "#architecture" ? "scheme" : "search";
+}
 export default function App() {
-  const [page, go] = useState("search"),
+  const [page, go] = useState(pageFromHash),
     [health, ready] = useState(),
     [count, total] = useState(0);
   const [query, setQuery] = useState(),
@@ -137,6 +140,11 @@ export default function App() {
     resolution,
   });
   function navigate(id) {
+    if (id === "scheme" || window.location.hash === "#architecture") {
+      const url = new URL(window.location.href);
+      url.hash = id === "scheme" ? "architecture" : "";
+      window.history.replaceState(null, "", url);
+    }
     go(id);
     compare(null);
     expand(false);
@@ -189,9 +197,9 @@ export default function App() {
       if (!signal.aborted) wait(false);
     }
   }
-  const choose = (m) => {
-    set(defaults);
-    start(m, defaults);
+  const choose = (m, options = defaults) => {
+    set(options);
+    start(m, options);
   };
   useEffect(() => {
     const ctrl = new AbortController();
@@ -200,7 +208,6 @@ export default function App() {
         ready(h);
         if (h.status !== "ok")
           throw Error("Загрузите каталог и соберите индексы. См. README.");
-        if (h.demo && !pending.current) choose(sample);
         return request("/model?limit=1", null, ctrl.signal);
       })
       .then((d) => total(d.count))
@@ -214,13 +221,25 @@ export default function App() {
         toggle(false);
       }
     };
+    const syncPage = () => navigate(pageFromHash());
+    window.addEventListener("hashchange", syncPage);
     window.addEventListener("keydown", escape);
     return () => {
       ctrl.abort();
       pending.current?.abort();
+      window.removeEventListener("hashchange", syncPage);
       window.removeEventListener("keydown", escape);
     };
   }, []);
+  useEffect(() => {
+    if (
+      page === "search" &&
+      health?.status === "ok" &&
+      health.demo &&
+      !pending.current
+    )
+      choose(sample);
+  }, [page, health]);
   const add = (f) => {
     if (f) start({ file: f, title: f.name });
   };
@@ -293,20 +312,13 @@ export default function App() {
         {page === "catalog" ? (
           <Catalog choose={choose} />
         ) : page === "scheme" ? (
-          <>
-            <div className="title">
-              <h1>Архитектура CADFind</h1>
-              <a className="subtle" target="_blank" href="/project_scheme.svg">
-                Открыть схему <ArrowUpRight />
-              </a>
-            </div>
-            <div className="panel diagram">
-              <img
-                src="/project_scheme.svg"
-                alt="Схема индексации и поиска CADFind"
-              />
-            </div>
-          </>
+          <Architecture
+            onExample={
+              health?.demo
+                ? (options) => choose(sample, { ...defaults, ...options })
+                : null
+            }
+          />
         ) : item ? (
           <Compare
             {...{
