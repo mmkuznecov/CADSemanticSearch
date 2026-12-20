@@ -131,6 +131,13 @@ def test_api(tmp_path, monkeypatch):
             result = search(k=1, mode=mode, refine=True)
             assert result.status_code == 200
             assert result.json()["results"][0]["model_id"] == "box"
+        hit = search(k=1, mode="shape", refine=True).json()["results"][0]
+        geo = hit["geometry"]
+        assert hit["score"] == pytest.approx(
+            (1 - geo["weight"]) * hit["retrieval_score"] + geo["weight"] * geo["similarity"],
+            abs=1e-6,
+        )
+        assert search(k=1, mode="dimensions").json()["results"][0]["dimensions_mm"] == [30, 20, 10]
         assert search(embedder="hunyuan3d").status_code == 404
         assert (
             c.post(
@@ -158,6 +165,7 @@ def test_api(tmp_path, monkeypatch):
             == 200
         )
         assert c.get("/feedback").json()["count"] == 1
+        assert c.get("/feedback").json()["entries"][0]["rating"] == 1
 
 
 @pytest.mark.parametrize("fmt", ["step", "iges"])
@@ -181,7 +189,7 @@ def test_cad_formats(tmp_path, fmt):
     assert mesh.extents == pytest.approx([10.0, 10.0, 10.0], abs=0.1)
 
 
-def test_duplicates_and_training(tmp_path):
+def test_duplicates_and_training(tmp_path, monkeypatch):
     from api.search import DEFAULT_WEIGHTS
     from scripts.duplicates import find_pairs
     from scripts.fit_weights import fit
@@ -189,6 +197,21 @@ def test_duplicates_and_training(tmp_path):
     box = trimesh.creation.box()
     build(tmp_path, [(mid, mid, box, "mm") for mid in ["a", "b"]])
     assert next(find_pairs(tmp_path))[:2] == ("a", "b")
+    for key, path in {
+        "DB_PATH": "catalogue.db",
+        "INDEX_DIR": "index",
+        "PROCESSED_DIR": "processed",
+        "POINTCLOUDS_DIR": "processed/pointclouds",
+    }.items():
+        monkeypatch.setattr(main, key, tmp_path / path)
+    with TestClient(main.app) as client:
+        report = client.get("/search/duplicates").json()
+        assert report["total"] == report["scanned"] == 2
+        (pair,) = report["pairs"]
+        assert pair["source"]["model_id"] == "a" and pair["target"]["model_id"] == "b"
+        assert pair["chamfer"] < 1e-5
+        assert client.get("/search/duplicates?limit=25").status_code == 422
+        assert client.get("/search/duplicates?offset=2").json()["pairs"] == []
     examples = [
         dict(
             rating=r,

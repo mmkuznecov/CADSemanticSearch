@@ -73,6 +73,7 @@ export default function Compare({
       await request("/feedback", {
         query_file: query.file,
         metadata: JSON.stringify({
+          query: { title: query.title, model_id: query.id },
           comment,
           rating,
           comparison: {
@@ -101,7 +102,7 @@ export default function Compare({
     <>
       <div className="title">
         <button className="subtle" onClick={back}>
-          <ArrowLeft /> К выдаче
+          <ArrowLeft /> {run.mode === "duplicates" ? "К парам" : "К выдаче"}
         </button>
         <h1>Сравнение деталей</h1>
         <button className="primary" onClick={() => choose(item)}>
@@ -244,11 +245,54 @@ export default function Compare({
                 <b>{v.toFixed(3)}</b>
               </div>
             ))}
-            <p>
-              {item.geometry
-                ? "Оценка учитывает расстояние между поверхностями."
-                : "Оценка до геометрического уточнения."}
-            </p>
+            {item.dimensions_mm ? (
+              <>
+                <div className="measure">
+                  Запрос, мм{" "}
+                  <b>
+                    {[...run.query.extents]
+                      .sort((a, b) => b - a)
+                      .map((x) => +x.toFixed(2))
+                      .join(" × ")}
+                  </b>
+                </div>
+                <div className="measure">
+                  Деталь, мм{" "}
+                  <b>
+                    {item.dimensions_mm.map((x) => +x.toFixed(2)).join(" × ")}
+                  </b>
+                </div>
+                <p>
+                  Оценка учитывает только три габарита. Отверстия и внутренние
+                  поверхности могут отличаться.
+                </p>
+              </>
+            ) : item.geometry ? (
+              <>
+                <div className="measure">
+                  По признакам · {Math.round(100 * (1 - item.geometry.weight))}%
+                  <b>{item.retrieval_score.toFixed(3)}</b>
+                </div>
+                <div className="measure">
+                  По поверхности · {Math.round(100 * item.geometry.weight)}%
+                  <b>{item.geometry.similarity.toFixed(3)}</b>
+                </div>
+                <p>
+                  При поиске по 512 точкам{" "}
+                  {run.mode === "partial"
+                    ? "расстояние от запроса до детали"
+                    : "расстояние Chamfer"}{" "}
+                  составило{" "}
+                  {(run.mode === "partial"
+                    ? item.geometry.directed
+                    : item.geometry.chamfer
+                  ).toFixed(4)}
+                  . Для осмотра пары совмещение выполняется заново.
+                </p>
+              </>
+            ) : (
+              <p>Оценка учитывает только сходство признаков.</p>
+            )}
           </div>
           {stats && (
             <div className="section">
@@ -300,7 +344,7 @@ export default function Compare({
             <p>
               {sent ? (
                 <>
-                  <Check /> {sent}
+                  {sent.startsWith("Спасибо") && <Check />} {sent}
                 </>
               ) : (
                 "С оценкой сохраняется файл запроса."

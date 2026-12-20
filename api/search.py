@@ -51,8 +51,13 @@ def by_size(index, mesh, k):
     query = np.sort(mesh.extents)[::-1]
     extents = np.array([json.loads(r[1]) for r in rows])
     diff = np.linalg.norm(extents - query, axis=1) / max(np.linalg.norm(query), 1e-8)
-    scores = {rows[i][0]: float(np.exp(-diff[i])) for i in np.argsort(diff)[:k]}
-    return index._enrich_from_db(list(scores), scores)
+    order = np.argsort(diff, kind="stable")[:k]
+    scores = {rows[i][0]: float(np.exp(-diff[i])) for i in order}
+    hits = index._enrich_from_db(list(scores), scores)
+    sizes = {rows[i][0]: extents[i].tolist() for i in order}
+    for hit in hits:
+        hit.dimensions_mm = sizes[hit.model_id]
+    return hits
 
 
 def radial_frame(points):
@@ -85,6 +90,7 @@ def rerank(hits: list[SearchResult], query, processed, cache, mode):
         # Monotone geometric similarity. We do not interpret scores as probabilities.
         geom = float(np.exp(-dist / 0.15))
         alpha = 0.8 if mode == "partial" else 0.55
+        hit.geometry.update(similarity=geom, weight=alpha)
         hit.score = (1 - alpha) * hit.score + alpha * geom
         if mode == "exact" and (dist > 0.025 or metrics["hausdorff"] > 0.12):
             continue

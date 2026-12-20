@@ -22,13 +22,15 @@ import {
   Clock3,
   ScanLine,
 } from "lucide-react";
-import { API_BASE, labels, modes } from "./constants";
-import { request } from "./utils/api";
+import { labels, modes } from "./constants";
+import { request, catalogQuery } from "./utils/api";
 import useMesh from "./hooks/useLocalMesh";
 import useFeatureData from "./hooks/useFeatureData";
 import MeshCanvas from "./components/MeshCanvas";
 import FeatureControls from "./components/FeatureControls";
 import FeatureMapView from "./components/FeatureMapView";
+import Review from "./components/Review";
+import { SearchCsv } from "./components/Csv";
 import Architecture from "./components/Architecture";
 import Compare from "./components/Compare";
 import ResultCard, { Preview } from "./components/ResultCard";
@@ -47,6 +49,9 @@ function IconButton({ label, children, ...props }) {
   );
 }
 function Catalog({ choose }) {
+  const [tab, select] = useState("models");
+  const [pair, openPair] = useState();
+
   const [q, type] = useState(""),
     [offset, move] = useState(0),
     [data, set] = useState(),
@@ -66,45 +71,79 @@ function Catalog({ choose }) {
   }, [offset, q]);
   return (
     <>
-      <div className="title">
-        <h1>
-          Каталог <em>{data?.count}</em>
-        </h1>
-        <input
-          type="search"
-          placeholder="Название или ID"
-          value={q}
-          onChange={(e) => {
-            move(0);
-            type(e.target.value);
-          }}
-        />
-      </div>
-      <p>Выберите деталь для поиска аналогов.</p>
-      <div className="catalog">
-        {data?.models.map((m) => (
-          <button key={m.model_id} className="panel" onClick={() => choose(m)}>
-            <Preview model={m} />
-            <strong>{m.name}</strong>
-            <small>
-              {m.model_id} · {m.n_faces.toLocaleString("ru-RU")} граней
-            </small>
-          </button>
-        ))}
-      </div>
-      {error || (data?.count === 0 && "Нет совпадений")}
-      {data?.count > 24 && (
-        <div className="line">
-          <button disabled={!offset} onClick={() => move(offset - 24)}>
-            Назад
-          </button>
-          <button
-            disabled={offset + 24 >= data.count}
-            onClick={() => move(offset + 24)}
-          >
-            Дальше
-          </button>
+      {!pair && (
+        <div className="title">
+          <h1>Каталог {tab === "models" && <em>{data?.count}</em>}</h1>
+          <div className="tabs" role="group" aria-label="Раздел каталога">
+            {Object.entries({
+              models: "Модели",
+              pairs: "Дубликаты",
+              history: "Оценки",
+            }).map(([key, label]) => (
+              <button
+                key={key}
+                className={tab === key ? "on" : ""}
+                aria-pressed={tab === key}
+                onClick={() => select(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
+      )}
+      {tab === "models" ? (
+        <>
+          <div className="catalog-tools">
+            <p>Выберите деталь для поиска аналогов.</p>
+            <input
+              type="search"
+              placeholder="Название или ID"
+              value={q}
+              onChange={(e) => {
+                move(0);
+                type(e.target.value);
+              }}
+            />
+          </div>
+          <div className="catalog">
+            {data?.models.map((m) => (
+              <button
+                key={m.model_id}
+                className="panel"
+                onClick={() => choose(m)}
+              >
+                <Preview model={m} />
+                <strong>{m.name}</strong>
+                <small>
+                  {m.model_id} · {m.n_faces.toLocaleString("ru-RU")} граней
+                </small>
+              </button>
+            ))}
+          </div>
+          {error || (data?.count === 0 && "Нет совпадений")}
+          {data?.count > 24 && (
+            <div className="line">
+              <button disabled={!offset} onClick={() => move(offset - 24)}>
+                Назад
+              </button>
+              <button
+                disabled={offset + 24 >= data.count}
+                onClick={() => move(offset + 24)}
+              >
+                Дальше
+              </button>
+            </div>
+          )}
+        </>
+      ) : (
+        <Review
+          key={tab}
+          history={tab === "history"}
+          choose={choose}
+          pair={pair}
+          open={openPair}
+        />
       )}
     </>
   );
@@ -161,17 +200,7 @@ export default function App() {
     fail("");
     setRun(null);
     try {
-      let next = input;
-      if (input.mesh_url) {
-        const r = await fetch(API_BASE + input.mesh_url, { signal });
-        if (!r.ok) throw Error("Не удалось получить модель из каталога");
-        const ext = r.headers.get("X-Mesh-Format") || "ply";
-        next = {
-          file: new File([await r.blob()], input.model_id + "." + ext),
-          title: input.name,
-          id: input.model_id,
-        };
-      }
+      const next = input.mesh_url ? await catalogQuery(input, signal) : input;
       if (signal.aborted) return;
       if (next.file.size > 64 * 1024 * 1024)
         throw Error("Максимальный размер файла 64 МБ");
@@ -574,9 +603,12 @@ export default function App() {
                 <div className="line resulthead">
                   <h2>Похожие детали {run && <em>{run.n_results}</em>}</h2>
                   {run && (
-                    <small title={JSON.stringify(run.timings_ms)}>
-                      <Clock3 /> {Math.round(run.timings_ms.total)} мс
-                    </small>
+                    <div className="row">
+                      <small title={JSON.stringify(run.timings_ms)}>
+                        <Clock3 /> {Math.round(run.timings_ms.total)} мс
+                      </small>
+                      <SearchCsv run={run} />
+                    </div>
                   )}
                 </div>
                 <div

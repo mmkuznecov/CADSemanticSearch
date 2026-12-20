@@ -42,7 +42,7 @@ from typing import Literal, Optional
 
 import numpy as np
 import trimesh
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -56,6 +56,7 @@ from embedders.base import EmbedderRegistry
 from embedders.physics import compute_voxel_features_viz
 from embedders.registration import align_meshes, load_points_by_id
 from indexer import CADIndex
+from scripts.duplicates import candidate_pairs
 
 from .search import DEFAULT_WEIGHTS, mirror, search, target_cloud
 
@@ -162,6 +163,7 @@ class SearchHit(BaseModel):
     components: dict[str, float] = Field(default_factory=dict)
     geometry: dict | None = None
     retrieval_score: float | None = None
+    dimensions_mm: list[float] | None = None
 
 
 class SearchResponse(BaseModel):
@@ -260,6 +262,47 @@ def models(limit: int = 60, offset: int = 0, q: str = ""):
         }
 
 
+@app.get("/search/duplicates")
+def duplicates(offset: int = Query(0, ge=0), limit: int = Query(24, ge=1, le=24)):
+    """Scan a bounded page of source models against the full active catalogue."""
+    if not DB_PATH.is_file() or not _index or not _index.stats():
+        raise HTTPException(503, "Для проверки пар нужен готовый индекс")
+    with catalog_db.catalogue(DB_PATH) as db:
+        where = " FROM models WHERE mesh_path != ''"
+        total = db.execute("SELECT COUNT(*)" + where).fetchone()[0]
+        rows = db.execute(
+            "SELECT model_id, mesh_path, name" + where + " ORDER BY model_id LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+    sources = {mid: name or mid for mid, _, name in rows}
+    pairs = []
+    try:
+        for mid, hit, chamfer, hausdorff in candidate_pairs(
+            _index, [(i, p) for i, p, _ in rows], PROCESSED_DIR, POINTCLOUDS_DIR, threshold=0.08
+        ):
+            pairs.append(
+                {
+                    "source": dict(model_id=mid, name=sources[mid], mesh_url=f"/model/{mid}/mesh"),
+                    "target": dict(
+                        model_id=hit.model_id,
+                        name=hit.name,
+                        mesh_url=f"/model/{hit.model_id}/mesh",
+                        components=hit.components,
+                        score=hit.score,
+                    ),
+                    "chamfer": chamfer,
+                    "hausdorff": hausdorff,
+                }
+            )
+    except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+        raise HTTPException(409, "Не удалось проверить пары. Проверьте сетки и индексы.") from exc
+    return {
+        "total": total,
+        "scanned": len(rows),
+        "pairs": sorted(pairs, key=lambda p: p["chamfer"]),
+    }
+
+
 @app.post("/features/preview")
 def preview(file: UploadFile = File(...)):
     m = parse(read_upload(file), file.filename)
@@ -334,6 +377,7 @@ def search_upload(
             components=r.components,
             geometry=r.geometry,
             retrieval_score=r.retrieval_score,
+            dimensions_mm=r.dimensions_mm,
         )
         for r in results
     ]
@@ -561,7 +605,7 @@ def save_feedback(
 
 
 @app.get("/feedback")
-def list_feedback(limit: int = 50):
+def list_feedback(limit: int = Query(50, ge=1, le=500)):
     FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
     files = sorted(FEEDBACK_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     entries = []
@@ -572,6 +616,7 @@ def list_feedback(limit: int = 50):
             entries.append(
                 {
                     "feedback_id": d.get("feedback_id"),
+                    "rating": d.get("rating"),
                     "timestamp": d.get("timestamp"),
                     "comment": d.get("comment", ""),
                     "comparison": d.get("comparison", {}),

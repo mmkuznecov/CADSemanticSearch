@@ -42,6 +42,7 @@ class SearchResult:
     components: dict[str, float] = field(default_factory=dict)
     geometry: dict | None = None
     retrieval_score: float | None = None
+    dimensions_mm: list[float] | None = None
 
 
 # ─────────────────────────────────────────────────────────────
