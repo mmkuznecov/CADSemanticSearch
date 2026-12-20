@@ -16,22 +16,19 @@ from __future__ import annotations
 
 import argparse
 import logging
-import sys
 from pathlib import Path
 
 import numpy as np
 
-_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
-sys.path.insert(0, _PROJECT_ROOT)
-
 # `import embedders` registers everything (physics + hunyuan3d).
 import embedders  # noqa: F401
 from common import db as catalog_db
-from common.mesh_io import load_mesh
+from common.normalize import unit_sphere
 from common.parallel import chunked, ensure_path, run_chunks
 from embedders.base import EmbedderRegistry
 from indexer import CADIndex
 
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 log = logging.getLogger(__name__)
 
 # Embedders that must run sequentially (heavy GPU model or single-threaded
@@ -44,7 +41,7 @@ _SEQUENTIAL_ONLY_EMBEDDERS = {"hunyuan3d"}
 # ─────────────────────────────────────────────────────────────
 
 
-def _embed_chunk(chunk, embedder_name: str, project_root: str):
+def _embed_chunk(chunk, embedder_name, project_root: str):
     """Embed a chunk of (model_id, mesh_path_str) tuples.
 
     Returns list of (model_id, vector_or_None). Failures yield None.
@@ -56,7 +53,7 @@ def _embed_chunk(chunk, embedder_name: str, project_root: str):
     from embedders.base import EmbedderRegistry as _Reg
 
     try:
-        emb = _Reg.get(embedder_name)
+        emb = _Reg.get(embedder_name) if isinstance(embedder_name, str) else embedder_name
     except Exception:
         return [(mid, None) for mid, _ in chunk]
 
@@ -67,9 +64,12 @@ def _embed_chunk(chunk, embedder_name: str, project_root: str):
             out.append((model_id, None))
             continue
         try:
-            vec = emb.embed(mesh).astype(np.float32)
+            vec = emb.embed(unit_sphere(mesh)).astype(np.float32)
+            if not np.isfinite(vec).all() or np.linalg.norm(vec) < 1e-10:
+                raise ValueError("invalid vector")
             out.append((model_id, vec))
-        except Exception:
+        except Exception as exc:
+            log.warning("%s/%s: %s", embedder_name, model_id, exc)
             out.append((model_id, None))
     return out
 
@@ -100,6 +100,8 @@ def build_one_embedder(
     def _flush():
         if batch_ids:
             index.add_vectors(emb.name, batch_ids, np.stack(batch_vecs))
+            if ok % (32 * batch_size) == 0:
+                index.save(emb.name)
             batch_ids.clear()
             batch_vecs.clear()
 
@@ -128,12 +130,13 @@ def build_one_embedder(
     run_chunks(
         chunks_str,
         _embed_chunk,
-        emb.name,
+        emb if force_seq else emb.name,
         _PROJECT_ROOT,
         n_jobs=1 if force_seq else n_jobs,
         desc=f"  {emb.name}",
         unit="mesh",
         on_result=_record,
+        collect=False,
     )
 
     _flush()
@@ -183,9 +186,7 @@ def main():
         default=None,
         help="Embedders to build (default: all registered)",
     )
-    parser.add_argument(
-        "--limit", type=int, default=None, help="Only process this many meshes"
-    )
+    parser.add_argument("--limit", type=int, default=None, help="Only process this many meshes")
     parser.add_argument(
         "--batch-size",
         type=int,
@@ -204,10 +205,12 @@ def main():
         default=64,
         help="Meshes per worker chunk (smaller = better load balancing)",
     )
+    parser.add_argument("--backend", choices=["flat", "hnsw", "ivf"], default="flat")
+    parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args()
 
     if args.embedders is None:
-        args.embedders = EmbedderRegistry.list()
+        args.embedders = [n for n in EmbedderRegistry.list() if n != "hunyuan3d"]
 
     db_path = Path(args.db)
     processed_dir = Path(args.processed)
@@ -220,8 +223,10 @@ def main():
         log.warning("Nothing to index — exiting.")
         return
 
-    index = CADIndex(index_dir, db_path)
-    index.load_all()
+    index = CADIndex(index_dir, db_path, args.backend)
+    if not args.rebuild:
+        index.load_all()
+    failures = 0
 
     for emb_name in args.embedders:
         try:
@@ -247,7 +252,10 @@ def main():
         )
         log.info(f"[{emb_name}] done: {ok} ok, {fail} failed")
         index.save(emb_name)
+        failures += fail
 
+    if failures:
+        raise SystemExit(f"{failures} failed embeddings")
     log.info("All done.")
     log.info(f"Final index stats: {index.stats()}")
 

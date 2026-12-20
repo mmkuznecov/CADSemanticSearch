@@ -1,11 +1,9 @@
 import { useMemo, useRef, useEffect } from "react";
 import * as THREE from "three";
 
-import { DISPLAY_MAX_DIM } from "../constants";
-
 /**
  * Render an instanced mesh of small cubes — one per occupied voxel.
- * Cube size derives from the voxel grid resolution + DISPLAY_MAX_DIM
+ * Cube size derives from the full grid span of 2
  * so it lines up with the underlying mesh in MeshCanvas.
  *
  * Colouring: each voxel's value in the selected channel is normalised
@@ -25,14 +23,10 @@ export default function VoxelGrid({ data, channel, matrix = null }) {
     if (!data) return { count: 0, voxelSize: 0, halfSize: 0 };
     const res = data.resolution;
     const positions = data.positions;
-    const cnt = (positions?.length ?? 0) / 3 | 0;
-    // The voxel grid is normalised to span ±0.9 (margin in unit_bbox),
-    // then displayed by the mesh's for_display scale. The two pieces
-    // are independent — the grid is anchored at the mesh bbox centre
-    // and the mesh has already been scaled to DISPLAY_MAX_DIM, so we
-    // use DISPLAY_MAX_DIM/res as the voxel pitch for visual size match.
-    const vSize = DISPLAY_MAX_DIM / res;
-    return { count: cnt, voxelSize: vSize, halfSize: DISPLAY_MAX_DIM / 2 };
+    const cnt = ((positions?.length ?? 0) / 3) | 0;
+    // The grid spans [-1,1], the normalized mesh inside it spans [-.9,.9].
+    const vSize = 2 / res;
+    return { count: cnt, voxelSize: vSize, halfSize: 1 };
   }, [data]);
 
   // Push positions + colours into instance attributes.
@@ -45,7 +39,8 @@ export default function VoxelGrid({ data, channel, matrix = null }) {
     if (!positions || positions.length === 0) return;
 
     // Find non-trivial value range for this channel.
-    let vmin = Infinity, vmax = -Infinity;
+    let vmin = Infinity,
+      vmax = -Infinity;
     for (const v of values) {
       if (v < vmin) vmin = v;
       if (v > vmax) vmax = v;
@@ -55,7 +50,7 @@ export default function VoxelGrid({ data, channel, matrix = null }) {
 
     const dummy = new THREE.Object3D();
     const colour = new THREE.Color();
-    const pitch = DISPLAY_MAX_DIM / res;
+    const pitch = 2 / res;
 
     for (let n = 0; n < count; n++) {
       const i = positions[n * 3];
@@ -89,10 +84,22 @@ export default function VoxelGrid({ data, channel, matrix = null }) {
     if (matrix && matrix.length === 16) {
       const m = new THREE.Matrix4();
       m.set(
-        matrix[0],  matrix[1],  matrix[2],  matrix[3],
-        matrix[4],  matrix[5],  matrix[6],  matrix[7],
-        matrix[8],  matrix[9],  matrix[10], matrix[11],
-        matrix[12], matrix[13], matrix[14], matrix[15],
+        matrix[0],
+        matrix[1],
+        matrix[2],
+        matrix[3],
+        matrix[4],
+        matrix[5],
+        matrix[6],
+        matrix[7],
+        matrix[8],
+        matrix[9],
+        matrix[10],
+        matrix[11],
+        matrix[12],
+        matrix[13],
+        matrix[14],
+        matrix[15],
       );
       meshRef.current.matrixAutoUpdate = false;
       meshRef.current.matrix.copy(m);
@@ -112,7 +119,7 @@ export default function VoxelGrid({ data, channel, matrix = null }) {
       receiveShadow={false}
     >
       <boxGeometry args={[1, 1, 1]} />
-      <meshStandardMaterial vertexColors metalness={0.05} roughness={0.7} />
+      <meshStandardMaterial metalness={0.05} roughness={0.7} />
     </instancedMesh>
   );
 }

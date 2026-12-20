@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Union
 
+import numpy as np
 import trimesh
 
 log = logging.getLogger(__name__)
@@ -32,7 +33,16 @@ def _flatten_and_check(mesh) -> Optional[trimesh.Trimesh]:
             return None
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
         return None
-    return mesh
+    if not np.isfinite(mesh.vertices).all() or len(mesh.faces) > 2_000_000:
+        return None
+    if mesh.faces.min() < 0 or mesh.faces.max() >= len(mesh.vertices):
+        return None
+    # STL has independent corners per triangle, OBJ may split seams.
+    # Repair connectivity before measuring topology in every ingestion path.
+    mesh.merge_vertices(merge_tex=True, merge_norm=True)
+    mesh.update_faces(mesh.nondegenerate_faces())
+    mesh.remove_unreferenced_vertices()
+    return mesh if len(mesh.faces) and mesh.area > 0 else None
 
 
 def load_mesh(
@@ -47,9 +57,7 @@ def load_mesh(
     when the extension is missing or ambiguous.
     """
     try:
-        mesh = trimesh.load(
-            str(source), force="mesh", process=process, file_type=file_type
-        )
+        mesh = trimesh.load(str(source), force="mesh", process=process, file_type=file_type)
     except Exception as e:
         log.debug(f"trimesh.load failed for {source}: {e}")
         return None
@@ -69,11 +77,18 @@ def load_mesh_from_bytes(
     isn't reliable for STL/PLY format detection.
     """
     suffix = Path(filename).suffix.lower()
+    if suffix not in {".ply", ".stl", ".obj", ".step", ".stp", ".iges", ".igs"}:
+        raise ValueError("Expected PLY, STL, OBJ, STEP or IGES")
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
     try:
-        mesh = trimesh.load(tmp_path, force="mesh", process=process)
+        if suffix in {".step", ".stp", ".iges", ".igs"}:
+            from common.brep import tessellate
+
+            mesh = tessellate(tmp_path)
+        else:
+            mesh = trimesh.load(tmp_path, force="mesh", process=process, skip_materials=True)
         mesh = _flatten_and_check(mesh)
         if mesh is None:
             raise ValueError("empty or invalid mesh")

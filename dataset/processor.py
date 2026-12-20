@@ -31,7 +31,7 @@ import sys
 import tarfile
 import time
 import zipfile
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -71,23 +71,6 @@ class ModelRecord:
 # ─────────────────────────────────────────────────────────────
 
 
-def _make_mem_factory():
-    """Return a py7zr WriterFactory that captures files into BytesIO buffers."""
-    import io as _io
-    from py7zr.io import WriterFactory
-
-    class _MemFactory(WriterFactory):
-        def __init__(self):
-            self.files: dict[str, _io.BytesIO] = {}
-
-        def create(self, filename: str):
-            buf = _io.BytesIO()
-            self.files[filename] = buf
-            return buf
-
-    return _MemFactory()
-
-
 def iter_archive_members(archive_path: Path) -> Iterator[tuple[str, bytes]]:
     """Yield (filename, raw_bytes) for every file inside the archive."""
     suffix = archive_path.suffix.lower()
@@ -100,13 +83,15 @@ def iter_archive_members(archive_path: Path) -> Iterator[tuple[str, bytes]]:
 
     elif suffix == ".7z":
         import py7zr
+        from py7zr.io import BytesIOFactory
 
-        factory = _make_mem_factory()
+        factory = BytesIOFactory(limit=sys.maxsize)
         with py7zr.SevenZipFile(archive_path, mode="r") as zf:
             zf.extract(factory=factory)  # fully in-memory, no disk I/O
 
-        for fname, buf in factory.files.items():
-            yield fname, buf.getvalue()
+        for fname, buf in factory.products.items():
+            buf.seek(0)
+            yield fname, buf.read()
 
     elif suffix in (".gz", ".bz2", ".xz") or ".tar" in suffixes:
         with tarfile.open(archive_path) as tf:
@@ -272,7 +257,6 @@ def _mesh_task(args: tuple) -> dict | None:
 
 
 class DatasetProcessor:
-
     def __init__(
         self,
         raw_dir: Path,
@@ -366,9 +350,7 @@ class DatasetProcessor:
                             log_events.append((result["model_id"], "obj", "ok", ""))
                             ok_count += 1
                         else:
-                            log_events.append(
-                                ("unknown", "obj", "error", "parse failed")
-                            )
+                            log_events.append(("unknown", "obj", "error", "parse failed"))
                         pbar.update(1)
 
                 self.db.flush_log(log_events)
@@ -379,7 +361,7 @@ class DatasetProcessor:
         log.info(
             f"  [obj] {archive_path.name} — "
             f"{ok_count}/{len(tasks)} ok  ({elapsed:.1f}s, "
-            f"{ok_count/max(elapsed,0.001):.0f} mesh/s)"
+            f"{ok_count / max(elapsed, 0.001):.0f} mesh/s)"
         )
         return ok_count
 
@@ -394,9 +376,7 @@ class DatasetProcessor:
 
         # count members first for accurate bar (cheap)
         members = list(iter_archive_members(archive_path))
-        pbar = tqdm(
-            total=len(members), desc=f"    {archive_path.name[:30]}", unit="feat"
-        )
+        pbar = tqdm(total=len(members), desc=f"    {archive_path.name[:30]}", unit="feat")
 
         # single transaction per archive
         try:
@@ -448,9 +428,7 @@ class DatasetProcessor:
 
         elapsed = time.perf_counter() - t_start
         total = self.db.count()
-        log.info(
-            f"Done — {total} models in catalogue  " f"(total wall-time {elapsed:.1f}s)"
-        )
+        log.info(f"Done — {total} models in catalogue  (total wall-time {elapsed:.1f}s)")
 
 
 # ─────────────────────────────────────────────────────────────

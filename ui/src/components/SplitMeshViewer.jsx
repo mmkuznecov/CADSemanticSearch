@@ -25,7 +25,7 @@ export default function SplitMeshViewer({
 
   const sync = useMemo(
     () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
-    [sharedView, syncEnabled]
+    [sharedView, syncEnabled],
   );
 
   return (
@@ -37,24 +37,18 @@ export default function SplitMeshViewer({
             geometry={queryGeometry}
             matrix={alignMatrix}
             sync={sync}
-            camera={{ position: [0, 0, 3], fov: 50 }}
             rig="soft"
           />
         ) : (
-          <EmptyCanvas>upload a mesh on the left</EmptyCanvas>
+          <EmptyCanvas>Загружаем деталь…</EmptyCanvas>
         )}
       </div>
       <div className="pane">
         <div className="pane-label">{rightLabel}</div>
         {compareGeometry ? (
-          <MeshCanvas
-            geometry={compareGeometry}
-            sync={sync}
-            camera={{ position: [0, 0, 3], fov: 50 }}
-            rig="soft"
-          />
+          <MeshCanvas geometry={compareGeometry} sync={sync} rig="soft" />
         ) : (
-          <EmptyCanvas>pick a result to compare</EmptyCanvas>
+          <EmptyCanvas>Загружаем деталь…</EmptyCanvas>
         )}
       </div>
     </div>

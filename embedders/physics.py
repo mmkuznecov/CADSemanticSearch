@@ -85,14 +85,18 @@ class MinkowskiFunctionalEmbedder(BaseEmbedder):
         for axis in range(3):
             slc1 = [slice(None)] * 3
             slc2 = [slice(None)] * 3
-            slc1[axis] = slice(1, padded.shape[axis] - 1)
-            slc2[axis] = slice(0, padded.shape[axis] - 2)
+            slc1[axis] = slice(1, None)
+            slc2[axis] = slice(None, -1)
             surface += np.sum(np.abs(padded[tuple(slc1)] - padded[tuple(slc2)]))
         v1 = surface / (6 * n) if n > 0 else 0.0
         v2_count = 0
         for a1, a2 in [(0, 1), (0, 2), (1, 2)]:
             v2_count += int(
-                np.sum(g * (1 - np.roll(g, 1, axis=a1)) * (1 - np.roll(g, 1, axis=a2)))
+                np.sum(
+                    g
+                    * (1 - np.roll(padded, 1, axis=a1)[1:-1, 1:-1, 1:-1])
+                    * (1 - np.roll(padded, 1, axis=a2)[1:-1, 1:-1, 1:-1])
+                )
             )
         v2 = v2_count / (12 * n) if n > 0 else 0.0
         _, n_components = ndimage_label(g)
@@ -136,10 +140,11 @@ class ShapeDistributionEmbedder(BaseEmbedder):
         pts = sample_points(mesh, self.n_samples)
         centroid = pts.mean(axis=0)
         d1 = np.linalg.norm(pts - centroid, axis=1)
-        idx_a = np.random.randint(0, len(pts), len(pts))
-        idx_b = np.random.randint(0, len(pts), len(pts))
+        rng = np.random.default_rng(42)
+        idx_a = rng.integers(0, len(pts), len(pts))
+        idx_b = rng.integers(0, len(pts), len(pts))
         d2 = np.linalg.norm(pts[idx_a] - pts[idx_b], axis=1)
-        idx_c = np.random.randint(0, len(pts), len(pts))
+        idx_c = rng.integers(0, len(pts), len(pts))
         ab = pts[idx_b] - pts[idx_a]
         ac = pts[idx_c] - pts[idx_a]
         cross = np.cross(ab, ac)
@@ -165,29 +170,31 @@ class SphericalHarmonicsEmbedder(BaseEmbedder):
     def __init__(self, l_max: int = 6, n_samples: int = 4096):
         self.l_max = l_max
         self.n_samples = n_samples
-        self.dim = (l_max + 1) ** 2
+        self.dim = l_max + 1
 
     @staticmethod
     def _real_sph_harmonics_batch(normals: np.ndarray, l_max: int) -> np.ndarray:
-        from scipy.special import sph_harm
+        try:
+            from scipy.special import sph_harm_y
+        except ImportError:  # scipy < 1.15
+            from scipy.special import sph_harm
+
+            def sph_harm_y(degree, order, polar, azimuth):
+                return sph_harm(order, degree, azimuth, polar)
 
         x, y, z = normals[:, 0], normals[:, 1], normals[:, 2]
         r = np.sqrt(x**2 + y**2 + z**2) + 1e-10
         theta = np.arccos(np.clip(z / r, -1, 1))
         phi = np.arctan2(y, x)
         cols = []
-        for l in range(l_max + 1):
-            for m in range(-l, l + 1):
+        for degree in range(l_max + 1):
+            for m in range(-degree, degree + 1):
                 if m < 0:
-                    Y = (
-                        np.sqrt(2)
-                        * (-1) ** m
-                        * sph_harm(abs(m), l, phi, theta).imag.real
-                    )
+                    Y = np.sqrt(2) * (-1) ** m * sph_harm_y(degree, abs(m), theta, phi).imag
                 elif m == 0:
-                    Y = sph_harm(0, l, phi, theta).real
+                    Y = sph_harm_y(degree, 0, theta, phi).real
                 else:
-                    Y = np.sqrt(2) * (-1) ** m * sph_harm(m, l, phi, theta).real.real
+                    Y = np.sqrt(2) * (-1) ** m * sph_harm_y(degree, m, theta, phi).real
                 cols.append(Y.real.astype(np.float32))
         return np.column_stack(cols)
 
@@ -195,7 +202,11 @@ class SphericalHarmonicsEmbedder(BaseEmbedder):
         _, normals = sample_points_with_normals(mesh, self.n_samples)
         Y = self._real_sph_harmonics_batch(normals, self.l_max)
         coeff = Y.mean(axis=0)
-        return coeff.astype(np.float32)
+        # The power per degree is invariant under rotations of the basis.
+        return np.array(
+            [np.linalg.norm(coeff[i * i : (i + 1) ** 2]) for i in range(self.l_max + 1)],
+            dtype=np.float32,
+        )
 
 
 @EmbedderRegistry.register
@@ -221,7 +232,7 @@ class GlobalGeometricEmbedder(BaseEmbedder):
             extents_sorted = np.sort(extents)[::-1]
             diag = np.linalg.norm(extents) + 1e-10
             feats[3:6] = extents_sorted / diag
-            feats[6] = float(mesh.euler_number)
+            feats[6] = np.arcsinh(mesh.euler_number)
             verts = mesh.vertices.astype(np.float32)
             centered = verts - verts.mean(axis=0)
             if len(centered) >= 4:
@@ -238,6 +249,7 @@ class GlobalGeometricEmbedder(BaseEmbedder):
             feats[15] = area / (4 * np.pi * r**2 + 1e-10)
         except Exception as e:
             log.warning(f"GlobalGeometricEmbedder failed: {e}")
+        feats[10:12] = np.arcsinh(feats[10:12])
         return feats
 
 
@@ -630,9 +642,7 @@ def _signed_dihedral_defects(mesh: trimesh.Trimesh) -> np.ndarray | None:
 # ─────────────────────────────────────────────────────────────
 
 
-def compute_voxel_feature_grid(
-    mesh: trimesh.Trimesh, res: int
-) -> tuple[np.ndarray, np.ndarray]:
+def compute_voxel_feature_grid(mesh: trimesh.Trimesh, res: int) -> tuple[np.ndarray, np.ndarray]:
     """
     Per-voxel Yarotsky features at resolution ``res``.  Mesh must be
     pre-normalised to (-1, 1)^3.
@@ -701,9 +711,9 @@ def compute_voxel_feature_grid(
     except Exception:
         pass
 
-    grid = np.stack(
-        [sa, ev[..., 0], ev[..., 1], ev[..., 2], vad, ead, ve], axis=0
-    ).astype(np.float32)
+    grid = np.stack([sa, ev[..., 0], ev[..., 1], ev[..., 2], vad, ead, ve], axis=0).astype(
+        np.float32
+    )
     return grid, occupied
 
 
@@ -733,8 +743,7 @@ def compute_voxel_features_viz(mesh: trimesh.Trimesh, res: int = 16) -> dict:
         }
     xi, yi, zi = occ[:, 0], occ[:, 1], occ[:, 2]
     features = {
-        name: grid[ch_i, xi, yi, zi].tolist()
-        for ch_i, name in enumerate(VOXEL_CHANNEL_NAMES)
+        name: grid[ch_i, xi, yi, zi].tolist() for ch_i, name in enumerate(VOXEL_CHANNEL_NAMES)
     }
     return {
         "resolution": res,
@@ -818,7 +827,10 @@ class YarotskyEmbedder(BaseEmbedder):
                 if len(vals) == 0:
                     parts.append(np.zeros(5, dtype=np.float32))
                 else:
-                    parts.append(
-                        np.percentile(vals, [0, 25, 50, 75, 100]).astype(np.float32)
-                    )
-        return np.concatenate(parts).astype(np.float32)
+                    parts.append(np.percentile(vals, [0, 25, 50, 75, 100]).astype(np.float32))
+        # Compress heavy tails (especially angle defects) and give each
+        # resolution the same norm, independently of mesh tessellation.
+        v = np.arcsinh(np.concatenate(parts).astype(np.float32))
+        for block in [v[:7], *np.split(v[7:], len(self.resolutions))]:
+            block /= max(np.linalg.norm(block), 1e-8)
+        return v

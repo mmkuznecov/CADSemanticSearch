@@ -28,34 +28,36 @@ Normalisation
 
 from __future__ import annotations
 
+import hashlib
 import json as _json
 import logging
 import os
-import sys
 import uuid as _uuid
+from contextlib import asynccontextmanager
 from datetime import datetime as _dt
 from pathlib import Path
-from typing import Optional
+from threading import Lock
+from time import perf_counter
+from typing import Literal, Optional
 
+import numpy as np
 import trimesh
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
-
-# Make project root importable when running with `uvicorn api.main:app`
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from pydantic import BaseModel, Field
 
 # Importing the embedders package auto-registers everything.
 import embedders  # noqa: F401
+from common import db as catalog_db
+from common.mesh_io import load_mesh, load_mesh_from_bytes
+from common.normalize import for_display, unit_sphere
 from embedders.base import EmbedderRegistry
 from embedders.physics import compute_voxel_features_viz
 from embedders.registration import align_meshes, load_points_by_id
 from indexer import CADIndex
 
-from common import db as catalog_db
-from common.mesh_io import load_mesh, load_mesh_from_bytes
-from common.normalize import for_display, unit_sphere
+from .search import DEFAULT_WEIGHTS, mirror, search, target_cloud
 
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -64,25 +66,38 @@ logging.basicConfig(level=logging.INFO)
 # Config
 # ─────────────────────────────────────────────────────────────
 
-PROCESSED_DIR = Path(os.getenv("PROCESSED_DIR", "data/processed"))
-INDEX_DIR = Path(os.getenv("INDEX_DIR", "data/index"))
-DB_PATH = Path(os.getenv("DB_PATH", "data/catalogue.db"))
+ROOT = Path(os.getenv("CAD_DATA", "data"))
+PROCESSED_DIR = Path(os.getenv("PROCESSED_DIR", ROOT / "processed"))
+INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "index"))
+DB_PATH = Path(os.getenv("DB_PATH", ROOT / "catalogue.db"))
 DEFAULT_K = int(os.getenv("DEFAULT_K", "20"))
 USE_HUNYUAN = os.getenv("USE_HUNYUAN", "0") == "1"
 
 # Pre-computed point clouds for /align (built by scripts/build_pointclouds.py).
 # If this directory exists and contains {shard}/{model_id}.npy, /align will
 # load target points from it; otherwise it falls back to live sampling.
-POINTCLOUDS_DIR = Path(os.getenv("POINTCLOUDS_DIR", "data/processed/pointclouds"))
-FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/feedback"))
+POINTCLOUDS_DIR = Path(os.getenv("POINTCLOUDS_DIR", ROOT / "processed/pointclouds"))
+FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", ROOT / "feedback"))
 
 # ─────────────────────────────────────────────────────────────
 # App + CORS
 # ─────────────────────────────────────────────────────────────
 
+_vectors = {}
+_lock = Lock()
+_weights = dict(DEFAULT_WEIGHTS)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    startup()
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="CAD Semantic Search",
-    version="0.5.0",
+    version="0.6.0",
     description="Upload a mesh -> find similar CAD models in ABC dataset",
 )
 app.add_middleware(
@@ -96,10 +111,21 @@ _index: CADIndex | None = None
 _embedders: dict = {}
 
 
-@app.on_event("startup")
-async def startup():
+def startup():
     global _index, _embedders
 
+    _vectors.clear()
+    target_cloud.cache_clear()
+    _embedders.clear()
+    _weights.clear()
+    _weights.update(DEFAULT_WEIGHTS)
+    if (INDEX_DIR / "weights.json").is_file():
+        custom = _json.loads((INDEX_DIR / "weights.json").read_text())
+        if not all(
+            isinstance(w, (int, float)) and np.isfinite(w) and w > 0 for w in custom.values()
+        ):
+            raise ValueError("Weights must be positive finite numbers")
+        _weights.update(custom)
     _index = CADIndex(INDEX_DIR, DB_PATH)
     _index.load_all()
 
@@ -107,8 +133,13 @@ async def startup():
     if USE_HUNYUAN:
         wanted.append("hunyuan3d")
     for name in wanted:
+        if name not in _index._indices:
+            continue
         try:
-            _embedders[name] = EmbedderRegistry.get(name)
+            instance = EmbedderRegistry.get(name)
+            if instance.dim != _index._indices[name].d:
+                raise ValueError("Index dimension mismatch")
+            _embedders[name] = instance
         except Exception as e:
             log.warning(f"Could not load embedder '{name}': {e}")
 
@@ -128,6 +159,9 @@ class SearchHit(BaseModel):
     n_vertices: int
     n_faces: int
     mesh_url: str
+    components: dict[str, float] = Field(default_factory=dict)
+    geometry: dict | None = None
+    retrieval_score: float | None = None
 
 
 class SearchResponse(BaseModel):
@@ -135,6 +169,8 @@ class SearchResponse(BaseModel):
     results: list[SearchHit]
     embedder_used: str
     n_results: int
+    timings_ms: dict
+    query: dict
 
 
 class ModelInfo(BaseModel):
@@ -171,88 +207,159 @@ def _load_target_mesh(model_id: str) -> trimesh.Trimesh:
 # ─────────────────────────────────────────────────────────────
 
 
+def read_upload(file):
+    data = file.file.read(64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024:
+        raise HTTPException(413, "Максимальный размер файла 64 МБ")
+    if not data:
+        raise HTTPException(400, "Empty file")
+    return data
+
+
+def parse(data, filename):
+    try:
+        return load_mesh_from_bytes(data, filename or "")
+    except Exception as exc:
+        raise HTTPException(422, f"Не удалось прочитать модель. {exc}") from exc
+
+
 @app.get("/health")
-async def health():
-    pc_cached = 0
-    if POINTCLOUDS_DIR.exists():
-        try:
-            pc_cached = sum(1 for _ in POINTCLOUDS_DIR.rglob("*.npy"))
-        except Exception:
-            pc_cached = 0
+def health():
+    ready = bool(_embedders and DB_PATH.exists())
     return {
-        "status": "ok",
-        "embedders": list(_embedders.keys()),
+        "status": "ok" if ready else "needs_index",
+        "embedders": list(_embedders),
         "indices": _index.stats() if _index else {},
-        "pointclouds": {
-            "dir": str(POINTCLOUDS_DIR),
-            "exists": POINTCLOUDS_DIR.exists(),
-            "n_cached": pc_cached,
-        },
+        "rebuild": _index.incompatible if _index else [],
+        "demo": (ROOT / "demo.flag").exists(),
+        "pointclouds": {"exists": POINTCLOUDS_DIR.exists(), "dir": str(POINTCLOUDS_DIR)},
     }
 
 
+@app.get("/model")
+def models(limit: int = 60, offset: int = 0, q: str = ""):
+    if not DB_PATH.is_file():
+        raise HTTPException(503, "Каталог не найден")
+    with catalog_db.catalogue(DB_PATH) as db:
+        db.create_function("fold", 1, lambda t: (t or "").casefold())
+        like = f"%{q.casefold()}%"
+        cond = " FROM models WHERE mesh_path != '' AND (fold(model_id) LIKE ? OR fold(name) LIKE ?)"
+        count = db.execute("SELECT count(*)" + cond, (like, like)).fetchone()[0]
+        rows = db.execute(
+            "SELECT model_id,name,n_vertices,n_faces"
+            + cond
+            + " ORDER BY model_id LIMIT ? OFFSET ?",
+            (like, like, min(max(limit, 1), 100), max(0, offset)),
+        )
+        return {
+            "count": count,
+            "models": [
+                dict(model_id=i, name=n or i, n_vertices=v, n_faces=f, mesh_url=f"/model/{i}/mesh")
+                for i, n, v, f in rows
+            ],
+        }
+
+
+@app.post("/features/preview")
+def preview(file: UploadFile = File(...)):
+    m = parse(read_upload(file), file.filename)
+    return Response(content=m.export(file_type="ply"), media_type="model/ply")
+
+
+def query_vectors(data, filename, mesh, names, mode):
+    key = (hashlib.sha256(data).digest(), Path(filename).suffix.lower(), mode == "mirror")
+    with _lock:
+        vectors = dict(_vectors.get(key, {}))
+    normalized = unit_sphere(mesh)
+    for name in names:
+        if name not in vectors:
+            try:
+                v = _embedders[name].embed(normalized)
+                if not np.isfinite(v).all() or np.linalg.norm(v) < 1e-10:
+                    raise ValueError("Invalid embedding")
+                vectors[name] = v
+            except Exception as exc:
+                log.warning("Failed to embed %s: %s", name, exc)
+    with _lock:
+        if len(_vectors) >= 128:
+            _vectors.pop(next(iter(_vectors)))
+        _vectors[key] = vectors
+    return {n: vectors[n] for n in names if n in vectors}
+
+
 @app.post("/search/upload", response_model=SearchResponse)
-async def search_upload(
+def search_upload(
     file: UploadFile = File(...),
-    k: int = Form(DEFAULT_K),
+    k: int = Form(DEFAULT_K, ge=1, le=100),
     embedder: str = Form("fused"),
+    mode: Literal["shape", "exact", "dimensions", "features", "partial", "mirror"] = Form("shape"),
+    refine: bool = Form(False),
+    source_id: str | None = Form(None),
 ):
-    data = await file.read()
-    if not data:
-        raise HTTPException(400, "Empty file")
-
-    try:
-        mesh = load_mesh_from_bytes(data, file.filename)
-    except Exception as e:
-        raise HTTPException(422, f"Could not parse mesh: {e}")
-
-    mesh = unit_sphere(mesh)
-
-    if embedder == "fused":
-        queries = {}
-        for name, emb in _embedders.items():
-            if name in _index._indices:
-                try:
-                    queries[name] = emb.embed(mesh)
-                except Exception as e:
-                    log.warning(f"Embed failed for {name}: {e}")
-        if not queries:
-            raise HTTPException(503, "No index available for search")
-        raw_results = _index.search_fused(queries, k=k)
-        embedder_used = "fused:" + "+".join(queries.keys())
-    else:
-        if embedder not in _embedders:
-            raise HTTPException(404, f"Embedder '{embedder}' not available")
-        if embedder not in _index._indices:
-            raise HTTPException(404, f"No index for embedder '{embedder}'")
-        try:
-            q = _embedders[embedder].embed(mesh)
-        except Exception as e:
-            raise HTTPException(500, f"Embedding failed: {e}")
-        raw_results = _index.search(embedder, q, k=k)
-        embedder_used = embedder
-
+    start = perf_counter()
+    data = read_upload(file)
+    mesh = parse(data, file.filename)
+    brep = mesh.metadata.get("brep")
+    unit = "mm" if brep else None
+    if source_id:
+        with catalog_db.catalogue(DB_PATH) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='dimensions'").fetchone():
+                row = db.execute(
+                    "SELECT unit,brep FROM dimensions WHERE model_id=?", (source_id,)
+                ).fetchone()
+                if row:
+                    unit, brep = row[0], _json.loads(row[1])
+        if mode == "dimensions" and unit != "mm":
+            raise HTTPException(409, "В каталоге нет сведений о единицах измерения этой детали")
+    if mode == "mirror":
+        mesh = mirror(mesh)
+    if embedder != "fused" and embedder not in _embedders:
+        raise HTTPException(404, "Дескриптор недоступен")
+    names = list(_embedders) if embedder == "fused" else [embedder]
+    queries = {} if mode == "dimensions" else query_vectors(data, file.filename, mesh, names, mode)
+    if not queries and mode != "dimensions":
+        raise HTTPException(503, "Индекс недоступен. Запустите scripts.build_index")
+    embedded = perf_counter()
+    results, timings = search(
+        _index, queries, mesh, k, mode, refine, PROCESSED_DIR, POINTCLOUDS_DIR, _weights
+    )
     hits = [
         SearchHit(
             model_id=r.model_id,
             name=r.name,
-            score=round(r.score, 4),
+            score=round(r.score, 6),
             n_vertices=r.n_vertices,
             n_faces=r.n_faces,
             mesh_url=f"/model/{r.model_id}/mesh",
+            components=r.components,
+            geometry=r.geometry,
+            retrieval_score=r.retrieval_score,
         )
-        for r in raw_results
+        for r in results
     ]
+    timings.update(
+        prepare=round(1000 * (embedded - start), 1), total=round(1000 * (perf_counter() - start), 1)
+    )
+    used = ("fused:" + "+".join(queries)) if embedder == "fused" else embedder
     return SearchResponse(
-        query_model_id=None,
+        query_model_id=source_id,
         results=hits,
-        embedder_used=embedder_used,
         n_results=len(hits),
+        embedder_used=used if queries else "dimensions",
+        timings_ms=timings,
+        query={
+            "vertices": len(mesh.vertices),
+            "faces": len(mesh.faces),
+            "watertight": bool(mesh.is_watertight),
+            "extents": mesh.extents.tolist(),
+            "brep": brep,
+            "unit": unit,
+        },
     )
 
 
 @app.get("/model/{model_id}", response_model=ModelInfo)
-async def get_model(model_id: str):
+def get_model(model_id: str):
     row = catalog_db.get_model(DB_PATH, model_id)
     if row is None:
         raise HTTPException(404, f"Model '{model_id}' not found")
@@ -268,7 +375,7 @@ async def get_model(model_id: str):
 
 
 @app.get("/model/{model_id}/mesh")
-async def get_mesh(model_id: str):
+def get_mesh(model_id: str):
     rel = catalog_db.get_mesh_path(DB_PATH, model_id)
     if not rel:
         raise HTTPException(404, f"No mesh for model '{model_id}'")
@@ -291,13 +398,13 @@ async def get_mesh(model_id: str):
 
 
 @app.post("/features/voxelize")
-async def voxelize_mesh(
+def voxelize_mesh(
     file: UploadFile = File(...),
     resolution: int = Form(16),
 ):
     """Per-voxel Yarotsky features for an uploaded mesh."""
     resolution = max(4, min(32, int(resolution)))
-    data = await file.read()
+    data = read_upload(file)
     if not data:
         raise HTTPException(400, "Empty file")
 
@@ -316,7 +423,7 @@ async def voxelize_mesh(
 
 
 @app.post("/features/voxelize_by_id")
-async def voxelize_by_id(
+def voxelize_by_id(
     model_id: str = Form(...),
     resolution: int = Form(16),
 ):
@@ -338,12 +445,15 @@ async def voxelize_by_id(
 
 
 @app.post("/align")
-async def align_endpoint(
+def align_endpoint(
     source_file: UploadFile = File(...),
     target_model_id: str = Form(...),
     rotation_only: bool = Form(False),
-    n_points: int = Form(4096),
-    trimmed_ratio: float = Form(0.8),
+    n_points: int = Form(4096, ge=128, le=16384),
+    trimmed_ratio: float = Form(0.8, gt=0, le=1),
+    deviations: bool = Form(False),
+    tolerance: float = Form(0.04, gt=0, le=2),
+    mirrored: bool = Form(False),
 ):
     """Find the rigid transform aligning `source_file` onto `target_model_id`.
 
@@ -351,7 +461,7 @@ async def align_endpoint(
     applied directly to the React BufferGeometry after its existing
     .center() + .scale(). See common.normalize.for_display for details.
     """
-    data = await source_file.read()
+    data = read_upload(source_file)
     if not data:
         raise HTTPException(400, "Empty source file")
     try:
@@ -359,33 +469,27 @@ async def align_endpoint(
     except Exception as e:
         raise HTTPException(422, f"Could not parse source mesh: {e}")
 
-    source_disp = for_display(source)
-
-    # Try precomputed target points first; fall back to live sampling.
-    target_points = load_points_by_id(target_model_id, POINTCLOUDS_DIR)
-    try:
-        if target_points is not None:
-            # Cache hit: skip target mesh load + sampling entirely.
-            result = align_meshes(
-                source_disp,
-                target=None,
-                target_points=target_points,
-                n_points=int(n_points),
-                trimmed_ratio=float(trimmed_ratio),
-                rotation_only=bool(rotation_only),
-            )
-        else:
-            target_disp = for_display(_load_target_mesh(target_model_id))
-            result = align_meshes(
-                source_disp,
-                target_disp,
-                n_points=int(n_points),
-                trimmed_ratio=float(trimmed_ratio),
-                rotation_only=bool(rotation_only),
-            )
-    except Exception as e:
-        log.warning(f"Alignment failed: {e}")
-        raise HTTPException(500, f"Alignment failed: {e}")
+    if not catalog_db.get_mesh_path(DB_PATH, target_model_id):
+        raise HTTPException(404, "Model not found")
+    source_disp = for_display(mirror(source) if mirrored else source)
+    points = load_points_by_id(target_model_id, POINTCLOUDS_DIR)
+    if points is not None and len(points) != n_points:
+        points = None
+    target = None if points is not None else for_display(_load_target_mesh(target_model_id))
+    result = align_meshes(
+        source_disp,
+        target,
+        target_points=points,
+        n_points=n_points,
+        trimmed_ratio=trimmed_ratio,
+        rotation_only=rotation_only,
+        deviations=deviations,
+        tolerance=tolerance,
+    )
+    if mirrored:
+        result["matrix"] = (
+            (np.array(result["matrix"]).reshape(4, 4) @ np.diag([-1, 1, 1, 1])).ravel().tolist()
+        )
 
     log.info(
         f"Align {source_file.filename} → {target_model_id}: "
@@ -403,14 +507,15 @@ async def align_endpoint(
 
 
 @app.post("/feedback")
-async def save_feedback(
+def save_feedback(
     query_file: UploadFile = File(...),
     metadata: str = Form(...),
 ):
     FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
     feedback_id = str(_uuid.uuid4())[:8]
-    ts = _dt.utcnow().isoformat()
-    mesh_data = await query_file.read()
+    ts = _dt.now().astimezone().isoformat()
+    mesh_data = read_upload(query_file)
+    m = parse(mesh_data, query_file.filename)
     ext = Path(query_file.filename or "mesh.stl").suffix.lower().lstrip(".")
     mesh_filename = f"{feedback_id}_query.{ext}"
     mesh_path = FEEDBACK_DIR / mesh_filename
@@ -422,10 +527,11 @@ async def save_feedback(
     except Exception:
         meta = {"raw": metadata}
 
+    if not isinstance(meta, dict):
+        meta = {"raw": metadata}
     # Best-effort: enrich metadata with query mesh stats. Failure here
     # shouldn't break the save, since the raw mesh is already on disk.
     try:
-        m = load_mesh_from_bytes(mesh_data, query_file.filename or "mesh.stl")
         meta.setdefault("query", {})
         meta["query"].update(
             n_vertices=int(len(m.vertices)),
@@ -437,10 +543,10 @@ async def save_feedback(
         pass
 
     payload = {
+        **meta,
         "feedback_id": feedback_id,
         "timestamp": ts,
         "query_mesh_file": mesh_filename,
-        **meta,
     }
     json_path = FEEDBACK_DIR / f"{feedback_id}.json"
     with open(json_path, "w") as fh:
@@ -455,11 +561,9 @@ async def save_feedback(
 
 
 @app.get("/feedback")
-async def list_feedback(limit: int = 50):
+def list_feedback(limit: int = 50):
     FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
-    files = sorted(
-        FEEDBACK_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
-    )
+    files = sorted(FEEDBACK_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     entries = []
     for p in files[:limit]:
         try:
@@ -486,6 +590,4 @@ async def list_feedback(limit: int = 50):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(
-        "api.main:app", host="0.0.0.0", port=8000, reload=True, log_level="info"
-    )
+    uvicorn.run("api.main:app", host="0.0.0.0", port=8000, reload=True, log_level="info")

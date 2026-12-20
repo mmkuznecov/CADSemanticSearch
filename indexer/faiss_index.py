@@ -3,14 +3,8 @@ indexer/faiss_index.py
 ─────────────────────────────────────────────────────────────
 Builds and queries FAISS indices for each registered embedder.
 
-Structure:
-  index/
-    hunyuan3d.faiss
-    minkowski.faiss
-    shape_dist.faiss
-    global_geom.faiss
-    fused.faiss        ← optional combined index
-    id_map.json        ← maps FAISS int id → model_id string
+Each generation has an index, ordered IDs and a manifest describing
+the feature pipeline. Unversioned indices require a rebuild.
 """
 
 from __future__ import annotations
@@ -18,13 +12,16 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import faiss
 import numpy as np
 
 from common.mesh_io import load_mesh
+from common.normalize import unit_sphere
+
+PIPELINE = "weld-sphere-power-log-v2"
 
 log = logging.getLogger(__name__)
 
@@ -37,11 +34,14 @@ log = logging.getLogger(__name__)
 @dataclass
 class SearchResult:
     model_id: str
-    score: float  # cosine similarity [0,1] or L2 distance
+    score: float  # cosine similarity, optionally refined by geometric similarity
     n_vertices: int
     n_faces: int
     mesh_path: str
     name: str
+    components: dict[str, float] = field(default_factory=dict)
+    geometry: dict | None = None
+    retrieval_score: float | None = None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -55,7 +55,10 @@ class CADIndex:
     All vectors are L2-normalised before storage → inner product = cosine sim.
     """
 
-    def __init__(self, index_dir: Path, db_path: Path):
+    def __init__(self, index_dir: Path, db_path: Path, backend: str = "flat"):
+        self.backend = backend
+        self.incompatible = []
+        self._rows = {}
         self.index_dir = Path(index_dir)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = Path(db_path)
@@ -76,9 +79,22 @@ class CADIndex:
     def save(self, name: str):
         if name not in self._indices:
             return
-        faiss.write_index(self._indices[name], str(self._index_path(name)))
-        with open(self._idmap_path(name), "w") as f:
-            json.dump(self._id_maps[name], f)
+        index = self._indices[name]
+        ip, mp = self._index_path(name), self._idmap_path(name)
+        manifest = ip.with_suffix(".manifest.json")
+        faiss.write_index(index, str(ip.with_suffix(".tmp")))
+        mp.with_suffix(".tmp").write_text(json.dumps(self._id_maps[name]))
+        meta = {
+            "pipeline": PIPELINE,
+            "size": index.ntotal,
+            "dim": index.d,
+            "backend": type(index).__name__,
+        }
+        manifest.with_suffix(".tmp").write_text(json.dumps(meta))
+        manifest.unlink(missing_ok=True)
+        ip.with_suffix(".tmp").replace(ip)
+        mp.with_suffix(".tmp").replace(mp)
+        manifest.with_suffix(".tmp").replace(manifest)
         log.info(f"Saved index '{name}' ({len(self._id_maps[name])} vectors)")
 
     def load(self, name: str) -> bool:
@@ -86,9 +102,24 @@ class CADIndex:
         mp = self._idmap_path(name)
         if not (p.exists() and mp.exists()):
             return False
-        self._indices[name] = faiss.read_index(str(p))
-        with open(mp) as f:
-            self._id_maps[name] = json.load(f)
+        manifest = p.with_suffix(".manifest.json")
+        meta = json.loads(manifest.read_text()) if manifest.exists() else {}
+        if meta.get("pipeline") != PIPELINE:
+            self.incompatible.append(name)
+            log.warning("%s needs rebuilding with scripts.build_index", name)
+            return False
+        index = faiss.read_index(str(p))
+        ids = json.loads(mp.read_text())
+        if (
+            index.ntotal != len(ids)
+            or len(set(ids)) != len(ids)
+            or meta["size"] != index.ntotal
+            or meta["dim"] != index.d
+        ):
+            raise ValueError(f"Inconsistent index and ID map: {name}")
+        self._indices[name] = index
+        self._id_maps[name] = ids
+        self._rows[name] = {mid: i for i, mid in enumerate(ids)}
         log.info(f"Loaded index '{name}' ({len(self._id_maps[name])} vectors)")
         return True
 
@@ -104,16 +135,40 @@ class CADIndex:
         vectors: float32 (N, dim), will be L2-normalised in place.
         """
         vecs = vectors.astype(np.float32).copy()
+        if (
+            vecs.ndim != 2
+            or len(vecs) != len(model_ids)
+            or not np.isfinite(vecs).all()
+            or np.any(np.linalg.norm(vecs, axis=1) < 1e-10)
+            or len(set(model_ids)) != len(model_ids)
+            or any(mid in self._rows.get(name, {}) for mid in model_ids)
+        ):
+            raise ValueError(f"Invalid vectors or duplicate IDs for {name}")
         faiss.normalize_L2(vecs)  # in-place L2 normalisation
 
         dim = vecs.shape[1]
 
         if name not in self._indices:
             # Inner product index (cosine after normalisation)
-            self._indices[name] = faiss.IndexFlatIP(dim)
+            idx = faiss.IndexFlatIP(dim)
+            if self.backend == "hnsw":
+                idx = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
+                idx.hnsw.efSearch = 300
+            elif self.backend == "ivf":
+                # Train only on the initial batch. Use a large --batch-size for IVF.
+                cells = max(1, min(512, len(vecs) // 40))
+                idx = faiss.IndexIVFFlat(idx, dim, cells, faiss.METRIC_INNER_PRODUCT)
+                idx.train(vecs)
+                idx.nprobe = min(16, cells)
+                idx.make_direct_map()
+            self._indices[name] = idx
+            self._rows[name] = {}
             self._id_maps[name] = []
 
         self._indices[name].add(vecs)
+        self._rows[name].update(
+            {mid: i for i, mid in enumerate(model_ids, len(self._id_maps[name]))}
+        )
         self._id_maps[name].extend(model_ids)
 
     # ── query ─────────────────────────────────────────────────
@@ -139,9 +194,7 @@ class CADIndex:
         id_map = self._id_maps[name]
         model_ids = [id_map[i] for i in indices if 0 <= i < len(id_map)]
         score_map = {
-            id_map[i]: float(scores[j])
-            for j, i in enumerate(indices)
-            if 0 <= i < len(id_map)
+            id_map[i]: float(scores[j]) for j, i in enumerate(indices) if 0 <= i < len(id_map)
         }
 
         return self._enrich_from_db(model_ids, score_map)
@@ -158,23 +211,46 @@ class CADIndex:
         weights: per-embedder score weights (default: equal)
         Returns re-ranked top-k results.
         """
-        weights = weights or {name: 1.0 for name in queries}
-        candidate_scores: dict[str, float] = {}
-        fetch_k = k * 5  # over-fetch for re-ranking
-
-        for name, q in queries.items():
-            w = weights.get(name, 1.0)
-            if name not in self._indices:
+        if not 1 <= k <= 300:
+            raise ValueError("k must be in 1..300")
+        weights = weights or {}
+        active = {}
+        candidates = set()
+        for name, vec in queries.items():
+            idx = self._indices.get(name)
+            weight = float(weights.get(name, 1.0))
+            if idx is None or weight <= 0:
                 continue
-            results = self.search(name, q, k=fetch_k)
-            for r in results:
-                candidate_scores[r.model_id] = (
-                    candidate_scores.get(r.model_id, 0.0) + w * r.score
-                )
+            q = np.asarray(vec, dtype=np.float32).reshape(-1)
+            norm = np.linalg.norm(q)
+            if not np.isfinite(norm) or norm < 1e-10 or q.size != idx.d:
+                raise ValueError(f"Invalid query for {name}")
+            q = q / norm
+            active[name] = (q, weight)
+            # Candidate generation is independent of the requested result count.
+            _, rows = idx.search(q[None, :], min(300, idx.ntotal))
+            candidates.update(self._id_maps[name][i] for i in rows[0] if i >= 0)
 
-        top_ids = sorted(candidate_scores, key=lambda x: -candidate_scores[x])[:k]
-        score_map = {mid: candidate_scores[mid] for mid in top_ids}
-        return self._enrich_from_db(top_ids, score_map)
+        # Only compare models for which the same channels are available.
+        ids = sorted(mid for mid in candidates if all(mid in self._rows[n] for n in active))
+        if not ids:
+            return []
+        columns = {}
+        total = np.zeros(len(ids))
+        for name, (q, weight) in active.items():
+            rows = np.array([self._rows[name][mid] for mid in ids], dtype=np.int64)
+            vectors = self._indices[name].reconstruct_batch(rows)
+            columns[name] = np.clip(vectors @ q, -1, 1)
+            total += columns[name] * weight
+        total /= sum(w for _, w in active.values())
+        order = np.argsort(-total, kind="stable")[:k]
+        scores = {ids[i]: float(total[i]) for i in order}
+        components = {ids[i]: {n: float(col[i]) for n, col in columns.items()} for i in order}
+        hits = self._enrich_from_db(list(scores), scores)
+        for hit in hits:
+            hit.components = components[hit.model_id]
+            hit.retrieval_score = hit.score
+        return hits
 
     # ── DB enrichment ─────────────────────────────────────────
 
@@ -212,8 +288,7 @@ class CADIndex:
 
     def stats(self) -> dict:
         return {
-            name: {"n_vectors": idx.ntotal, "dim": idx.d}
-            for name, idx in self._indices.items()
+            name: {"n_vectors": idx.ntotal, "dim": idx.d} for name, idx in self._indices.items()
         }
 
 
@@ -246,7 +321,8 @@ class IndexBuilder:
         full = self.processed_dir / mesh_path
         if not full.exists():
             return None
-        return load_mesh(full)
+        mesh = load_mesh(full)
+        return unit_sphere(mesh) if mesh is not None else None
 
     def _iter_unembedded(self, embedder_name: str):
         """Yield (model_id, mesh_path) for models not yet embedded."""
@@ -283,10 +359,7 @@ class IndexBuilder:
                     try:
                         vecs = embedder.embed_batch(batch_meshes)
                         self.index.add_vectors(embedder.name, batch_ids, vecs)
-                        log.info(
-                            f"  [{i+1}/{len(pending)}] "
-                            f"Embedded {len(batch_meshes)} models"
-                        )
+                        log.info(f"  [{i + 1}/{len(pending)}] Embedded {len(batch_meshes)} models")
                     except Exception as e:
                         log.error(f"Batch embed failed: {e}")
                     batch_ids = []

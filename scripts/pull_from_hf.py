@@ -12,8 +12,7 @@ Final layout under --dst
     processed/meshes/{shard}/{id}.{ply,obj,stl}
     processed/pointclouds/{shard}/{id}.npy
 
-This is a drop-in for the API — point DB_PATH and PROCESSED_DIR at
---dst and everything works without code changes.
+Rebuild legacy FAISS indices using scripts.build_index before serving.
 
 Usage
 ─────
@@ -95,9 +94,7 @@ def _clean_hf_cache(dst: Path) -> None:
     hf_cache = dst / ".cache"
     if hf_cache.exists():
         try:
-            size_mb = (
-                sum(f.stat().st_size for f in hf_cache.rglob("*") if f.is_file()) / 1e6
-            )
+            size_mb = sum(f.stat().st_size for f in hf_cache.rglob("*") if f.is_file()) / 1e6
             shutil.rmtree(hf_cache)
             log.info(f"Removed .cache/ ({size_mb:.0f} MB freed)")
         except Exception as e:
@@ -122,7 +119,9 @@ def _load_progress(dst: Path) -> set[str]:
 
 def _save_progress(dst: Path, done: set[str]) -> None:
     """Persist the set of completed shard names to disk."""
-    (dst / _PROGRESS_FILE).write_text(json.dumps(sorted(done), indent=2))
+    temp = dst / (_PROGRESS_FILE + ".tmp")
+    temp.write_text(json.dumps(sorted(done), indent=2))
+    temp.replace(dst / _PROGRESS_FILE)
 
 
 def _clear_progress(dst: Path) -> None:
@@ -172,10 +171,7 @@ def unpack_shards(
     pending = [t for t in tars if t.name not in done]
 
     if done:
-        log.info(
-            f"Resuming: {len(done)} shard(s) already extracted, "
-            f"{len(pending)} remaining"
-        )
+        log.info(f"Resuming: {len(done)} shard(s) already extracted, {len(pending)} remaining")
     else:
         log.info(f"Starting fresh: {len(tars)} shard(s) to unpack")
 
@@ -237,6 +233,8 @@ def unpack_shards(
             shard_ok = False
             n_errors += 1
 
+        if not shard_files and shard_ok:
+            raise RuntimeError(f"No recognized files in {tar_path.name}")
         if shard_ok:
             seen.update(shard_seen)
             n_files += shard_files
@@ -255,7 +253,7 @@ def unpack_shards(
                 f"Stopping after {n_errors} error(s). "
                 f"Progress saved — re-run with --skip-download to resume."
             )
-            break
+            raise RuntimeError(f"Incomplete extraction of {tar_path.name}")
 
     if n_skipped:
         log.warning(f"Skipped {n_skipped} tar member(s) with unrecognised extension")
@@ -283,6 +281,12 @@ def verify_layout(dst: Path) -> list[str]:
         try:
             conn = sqlite3.connect(str(db))
             n_models = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
+            missing = sum(
+                not (dst / "processed" / path).is_file()
+                for (path,) in conn.execute("SELECT mesh_path FROM models WHERE mesh_path != ''")
+            )
+            if missing:
+                problems.append(f"{missing} catalogued meshes missing")
             conn.close()
             log.info(f"catalogue.db  : {n_models:,} models")
             if n_models == 0:
@@ -299,6 +303,9 @@ def verify_layout(dst: Path) -> list[str]:
         if not faiss_files:
             problems.append("index/ has no .faiss files")
         else:
+            for f in faiss_files:
+                if not f.with_name(f.stem + "_ids.json").is_file():
+                    problems.append(f"{f.name} missing ID map")
             log.info(f"index/        : {len(faiss_files)} embedder index(es)")
 
     # processed/meshes/
@@ -307,9 +314,7 @@ def verify_layout(dst: Path) -> list[str]:
         problems.append("processed/meshes/ is missing")
     else:
         n_meshes = sum(
-            1
-            for _ in meshes_dir.rglob("*")
-            if _.suffix.lower() in {".ply", ".stl", ".obj"}
+            1 for _ in meshes_dir.rglob("*") if _.suffix.lower() in {".ply", ".stl", ".obj"}
         )
         log.info(f"processed/meshes/: {n_meshes:,} mesh files")
         if n_meshes == 0:
@@ -340,12 +345,8 @@ def main() -> int:
         description="Pull a HF dataset and unpack WebDataset shards into the "
         "sharded layout the local API expects."
     )
-    p.add_argument(
-        "--repo", required=True, help="HF repo id, e.g. 'mmkuznecov/cad-search-50k'"
-    )
-    p.add_argument(
-        "--dst", required=True, type=Path, help="Local destination dir (e.g. 'data')"
-    )
+    p.add_argument("--repo", required=True, help="HF repo id, e.g. 'mmkuznecov/cad-search-50k'")
+    p.add_argument("--dst", required=True, type=Path, help="Local destination dir (e.g. 'data')")
     p.add_argument(
         "--token",
         default=None,
@@ -402,21 +403,20 @@ def main() -> int:
     # ── Unpack ──────────────────────────────────────────────
     if shards_dir.is_dir():
         processed_dir = dst / "processed"
-        n_files, n_models = unpack_shards(
-            shards_dir,
-            processed_dir,
-            dst,
-            keep_shards=args.keep_shards,
-        )
+        try:
+            n_files, n_models = unpack_shards(
+                shards_dir, processed_dir, dst, keep_shards=args.keep_shards
+            )
+        except (RuntimeError, OSError) as exc:
+            log.error("%s", exc)
+            return 1
 
         if n_files == 0 and not _load_progress(dst):
             log.error("No files extracted — something is off with the shards.")
             return 1
 
         if n_files > 0:
-            log.info(
-                f"Extracted {n_files:,} file(s) for {n_models:,} distinct model(s)"
-            )
+            log.info(f"Extracted {n_files:,} file(s) for {n_models:,} distinct model(s)")
 
         # Remove empty shards dir if all shards were deleted.
         if not args.keep_shards and shards_dir.is_dir():
@@ -436,9 +436,7 @@ def main() -> int:
         log.error("Layout verification FAILED:")
         for prob in problems:
             log.error(f"  • {prob}")
-        log.error(
-            "Re-run with --skip-download to resume extraction, " "or check disk space."
-        )
+        log.error("Re-run with --skip-download to resume extraction, or check disk space.")
         return 1
 
     # Clean up progress file on successful completion.

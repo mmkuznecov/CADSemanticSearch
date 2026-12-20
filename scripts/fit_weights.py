@@ -1,0 +1,53 @@
+"""Fit nonnegative fusion weights from explicit local feedback, offline."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import minimize
+
+from api.search import DEFAULT_WEIGHTS
+
+
+def fit(entries):
+    names = list(DEFAULT_WEIGHTS)
+    X, y = [], []
+    for item in entries:
+        if not isinstance(item, dict) or item.get("rating") not in (0, 1, 2):
+            continue
+        comparison = item.get("comparison")
+        if not isinstance(comparison, dict) or comparison.get("mode") != "shape":
+            continue
+        components = comparison.get("components")
+        if not isinstance(components, dict) or not all(n in components for n in names):
+            continue
+        row = [components[n] for n in names]
+        if all(isinstance(v, (int, float)) and -1 <= v <= 1 for v in row):
+            X.append(row)
+            y.append(int(item["rating"] > 0))
+    if min(y.count(1), y.count(0)) < 3:
+        raise ValueError("Need at least 3 positive and 3 negative fused shape ratings")
+    X = np.asarray(X)
+    y = np.asarray(y)
+    prior = np.array(list(DEFAULT_WEIGHTS.values()), dtype=float)
+
+    def loss(theta):
+        w, b = theta[:-1], theta[-1]
+        logits = X @ w + b
+        return np.sum(np.logaddexp(0, logits) - y * logits) + 0.05 * np.sum((w - prior) ** 2)
+
+    result = minimize(loss, np.r_[prior, -3.0], bounds=[(0.05, 20)] * len(names) + [(None, None)])
+    if not result.success:
+        raise ValueError(result.message)
+    return dict(zip(names, result.x[:-1].tolist()))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("data/demo"))
+    args = parser.parse_args()
+    weights = fit(json.loads(p.read_text()) for p in (args.root / "feedback").glob("*.json"))
+    out = args.root / "index" / "weights.json"
+    out.write_text(json.dumps(weights, indent=2))
+    print("Saved", out, "Restart the API to activate.")

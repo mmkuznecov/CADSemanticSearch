@@ -17,7 +17,7 @@ Setup (one-time):
 Enable in API:
     USE_HUNYUAN=1 uvicorn api.main:app --port 8000
 
-The embedder gracefully falls back to zeros if hy3dgen is not installed,
+The embedder raises an error if hy3dgen is not installed,
 so the rest of the system continues to work without it.
 """
 
@@ -73,6 +73,8 @@ class Hunyuan3DEmbedder(BaseEmbedder):
         self._model_path = str(model_path or _DEFAULT_MODEL)
         self._subfolder = subfolder
         self._load()
+        if self._vae is None:
+            raise RuntimeError("Hunyuan3D unavailable, check torch, hy3dgen and weights")
 
     # ── load ─────────────────────────────────────────────────
 
@@ -82,7 +84,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
             self._torch = torch
         except ImportError:
-            log.warning("PyTorch not installed — Hunyuan3DEmbedder will return zeros.")
+            log.warning("PyTorch not installed.")
             return
 
         try:
@@ -116,8 +118,8 @@ class Hunyuan3DEmbedder(BaseEmbedder):
                     if z.dim() == 3:
                         z = z.mean(1)
                     self.dim = z.shape[-1]
-                except Exception:
-                    pass  # keep default dim=512
+                except Exception as exc:
+                    raise RuntimeError("Hunyuan3D encoder probe failed") from exc
 
             log.info(f"Hunyuan3D VAE loaded — latent dim={self.dim}")
 
@@ -144,8 +146,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
         if self._vae is None:
-            log.debug("Hunyuan3D VAE not loaded — returning zeros")
-            return np.zeros(self.dim, dtype=np.float32)
+            raise RuntimeError("Hunyuan3D embedding unavailable")
 
         try:
             pc = self._mesh_to_pointcloud(mesh)  # (1, 6, N)
@@ -163,12 +164,12 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
         except Exception as e:
             log.warning(f"Hunyuan3D encode failed: {e}")
-            return np.zeros(self.dim, dtype=np.float32)
+            raise RuntimeError("Hunyuan3D embedding unavailable")
 
     def embed_batch(self, meshes: list[trimesh.Trimesh]) -> np.ndarray:
         """GPU-batched encode for build_index speed."""
         if self._vae is None:
-            return np.zeros((len(meshes), self.dim), dtype=np.float32)
+            raise RuntimeError("Hunyuan3D batch unavailable")
 
         try:
             pcs = self._torch.cat(
@@ -185,4 +186,4 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
         except Exception as e:
             log.warning(f"Hunyuan3D batch encode failed: {e}")
-            return np.zeros((len(meshes), self.dim), dtype=np.float32)
+            raise RuntimeError("Hunyuan3D batch unavailable")

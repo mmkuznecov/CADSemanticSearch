@@ -98,6 +98,8 @@ def load_points_by_id(
     Returns float32 array of shape (N, 3). Never raises on missing/corrupt
     files — caller can fall back to live sampling.
     """
+    if not model_id or not model_id.replace("-", "").replace("_", "").isalnum():
+        return None
     p = points_path_for(model_id, pointclouds_dir)
     if not p.exists():
         return None
@@ -106,7 +108,7 @@ def load_points_by_id(
     except Exception as e:
         log.debug(f"Failed to load {p}: {e}")
         return None
-    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
+    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0 or not np.isfinite(pts).all():
         log.debug(f"Cached points {p} have unexpected shape {pts.shape}")
         return None
     return pts.astype(np.float32, copy=False)
@@ -223,6 +225,9 @@ def align_meshes(
     rotation_only: bool = False,
     target_points: np.ndarray | None = None,
     source_points: np.ndarray | None = None,
+    deviations: bool = False,
+    tolerance: float = 0.04,
+    max_iter: int = 80,
 ) -> dict:
     """
     Find the rigid transform mapping ``source`` onto ``target``.
@@ -282,6 +287,8 @@ def align_meshes(
     else:
         raise ValueError("align_meshes needs either `target` or `target_points`")
 
+    if min(len(P), len(Q)) < 10 or not 0 < trimmed_ratio <= 1:
+        raise ValueError("Need at least ten points and 0 < trimmed_ratio <= 1")
     # ── Pre-alignment RMS ────────────────────────────────────
     tQ = cKDTree(Q)
     rms_initial = float(np.sqrt(np.mean(tQ.query(P)[0] ** 2)))
@@ -291,16 +298,18 @@ def align_meshes(
     for c in cands:
         c["rms"] = float(np.sqrt(np.mean(tQ.query(c["P_aligned"])[0] ** 2)))
     best = min(cands, key=lambda c: c["rms"])
+    # Near-symmetric objects can have unstable PCA axes.
+    if rms_initial <= best["rms"]:
+        best = dict(R=np.eye(3), t=np.zeros(3), P_aligned=P, signs=None, rms=rms_initial)
 
     # ── ICP refinement ──────────────────────────────────────
     R_icp, t_icp, _, hist = _icp(
         best["P_aligned"],
         Q,
-        max_iter=80,
+        max_iter=max_iter,
         tol=1e-7,
         trimmed_ratio=trimmed_ratio,
     )
-    rms_final = hist[-1] if hist else best["rms"]
 
     # ── Compose full transform ──────────────────────────────
     R_tot = R_icp @ best["R"]
@@ -320,7 +329,26 @@ def align_meshes(
     M[:3, :3] = R_tot
     M[:3, 3] = t_tot
 
+    # Always report all-point distances *after* applying the returned matrix.
+    final = _apply_rt(P, R_tot, t_tot)
+    d = tQ.query(final)[0]
+    reverse = cKDTree(final).query(Q)[0]
+    rms_final = float(np.sqrt(np.mean(d**2)))
+    extra = {}
+    if deviations:
+        extra = {
+            "samples": final.round(6).ravel().tolist(),
+            "distances": d.round(6).tolist(),
+            "target_samples": Q.round(6).ravel().tolist(),
+            "target_distances": reverse.round(6).tolist(),
+        }
     return {
+        **extra,
+        "chamfer": float((d.mean() + reverse.mean()) / 2),
+        "directed": float(d.mean()),
+        "hausdorff": float(max(d.max(), reverse.max())),
+        "coverage": float(((d <= tolerance).mean() + (reverse <= tolerance).mean()) / 2),
+        "tolerance": tolerance,
         "matrix": M.flatten().tolist(),  # row-major 16 floats
         "rms_initial": rms_initial,
         "rms_pca": best["rms"],

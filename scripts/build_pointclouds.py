@@ -21,18 +21,14 @@ from __future__ import annotations
 
 import argparse
 import logging
-import sys
 from pathlib import Path
 
 import numpy as np
 
-_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
-sys.path.insert(0, _PROJECT_ROOT)
-
 from common import db as catalog_db
-from common.normalize import for_display
 from common.parallel import chunked, ensure_path, run_chunks
 
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 log = logging.getLogger(__name__)
 
 
@@ -129,9 +125,7 @@ def main():
         datefmt="%H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(
-        description="Pre-compute FPS point clouds for /align"
-    )
+    parser = argparse.ArgumentParser(description="Pre-compute FPS point clouds for /align")
     parser.add_argument("--db", default="data/catalogue.db")
     parser.add_argument("--processed", default="data/processed")
     parser.add_argument(
@@ -151,16 +145,10 @@ def main():
         default=4,
         help="Uniform oversample factor before FPS (higher = more uniform but slower)",
     )
-    parser.add_argument(
-        "--workers", type=int, default=1, help="joblib workers (-1 = all CPUs)"
-    )
-    parser.add_argument(
-        "--chunk-size", type=int, default=32, help="Meshes per worker chunk"
-    )
+    parser.add_argument("--workers", type=int, default=1, help="joblib workers (-1 = all CPUs)")
+    parser.add_argument("--chunk-size", type=int, default=32, help="Meshes per worker chunk")
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument(
-        "--force", action="store_true", help="Re-sample even if cached file exists"
-    )
+    parser.add_argument("--force", action="store_true", help="Re-sample even if cached file exists")
     args = parser.parse_args()
 
     db_path = Path(args.db)
@@ -168,9 +156,7 @@ def main():
     pc_dir = Path(args.pointclouds)
     pc_dir.mkdir(parents=True, exist_ok=True)
 
-    todo = discover_pending(
-        db_path, processed_dir, pc_dir, limit=args.limit, force=args.force
-    )
+    todo = discover_pending(db_path, processed_dir, pc_dir, limit=args.limit, force=args.force)
     log.info(f"{len(todo)} meshes pending point-cloud generation")
     if not todo:
         log.info("Nothing to do — exiting.")
@@ -199,6 +185,7 @@ def main():
         n_jobs=args.workers,
         desc="pointclouds",
         unit="mesh",
+        collect=False,
         on_result=_on_result,
     )
 

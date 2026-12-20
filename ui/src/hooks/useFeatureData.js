@@ -18,12 +18,15 @@ import { API_BASE } from "../constants";
  * the consumer — useful when the user toggles between mesh / feature view.
  */
 export default function useFeatureData({ file, modelId, resolution, enabled }) {
-  const [data, setData]       = useState(null);
+  const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError]     = useState(null);
+  const [error, setError] = useState(null);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setData(null);
+      return;
+    }
     if (!file && !modelId) {
       setData(null);
       return;
@@ -32,6 +35,7 @@ export default function useFeatureData({ file, modelId, resolution, enabled }) {
     const ctrl = new AbortController();
     let cancelled = false;
     setLoading(true);
+    setData(null);
     setError(null);
 
     const form = new FormData();
@@ -55,14 +59,21 @@ export default function useFeatureData({ file, modelId, resolution, enabled }) {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })
-      .then((d) => { if (!cancelled) setData(d); })
+      .then((d) => {
+        if (!cancelled) setData(d);
+      })
       .catch((err) => {
         if (cancelled || err?.name === "AbortError") return;
         setError(err);
       })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
-    return () => { cancelled = true; ctrl.abort(); };
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
   }, [enabled, file, modelId, resolution]);
 
   return { data, loading, error };

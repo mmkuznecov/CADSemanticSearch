@@ -28,13 +28,13 @@ export default function SplitFeatureViewer({
 
   const sync = useMemo(
     () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
-    [sharedView, syncEnabled]
+    [sharedView, syncEnabled],
   );
 
   return (
     <div className="split">
       <div className="pane">
-        <div className="pane-label">query — {channel}</div>
+        <div className="pane-label">Запрос · {channel}</div>
         <FeatureMapView
           data={queryData}
           geometry={queryGeometry}
@@ -45,7 +45,7 @@ export default function SplitFeatureViewer({
         />
       </div>
       <div className="pane">
-        <div className="pane-label">match — {channel}</div>
+        <div className="pane-label">Аналог · {channel}</div>
         <FeatureMapView
           data={compareData}
           geometry={compareGeometry}

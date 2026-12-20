@@ -44,6 +44,7 @@ def run_chunks(
     desc: str = "",
     unit: str = "item",
     on_result: Callable[[R], None] | None = None,
+    collect: bool = True,
 ) -> list[R]:
     """Run `worker_fn(chunk, *worker_args)` over chunks, parallel if possible.
 
@@ -68,7 +69,8 @@ def run_chunks(
 
     def _consume(result_list: list[R]):
         for r in result_list:
-            out.append(r)
+            if collect:
+                out.append(r)
             if on_result is not None:
                 on_result(r)
             pbar.update(1)

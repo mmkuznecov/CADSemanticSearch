@@ -1,450 +1,620 @@
-// App.jsx — composition root.
-// All heavy lifting lives in lib/, hooks/, and components/. This file is
-// just state + callbacks + JSX glue.
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
+import {
+  Box,
+  Boxes,
+  ChevronDown,
+  CloudUpload,
+  Cuboid,
+  Expand,
+  FileBox,
+  FolderOpen,
+  Grid3x3,
+  Layers,
+  Mouse,
+  Network,
+  RotateCcw,
+  Search,
+  Settings2,
+  Shapes,
+  Upload,
+  X,
+  ArrowUpRight,
+  LoaderCircle,
+  Clock3,
+  ScanLine,
+} from "lucide-react";
+import { API_BASE, labels, modes } from "./constants";
+import { request } from "./utils/api";
+import useMesh from "./hooks/useLocalMesh";
+import useFeatureData from "./hooks/useFeatureData";
+import MeshCanvas from "./components/MeshCanvas";
+import FeatureControls from "./components/FeatureControls";
+import FeatureMapView from "./components/FeatureMapView";
+import Compare from "./components/Compare";
+import ResultCard, { Preview } from "./components/ResultCard";
 
-import { API_BASE, EMBEDDERS, FEATURE_CHANNELS } from "./constants";
-import { fmtNum, fmtInt } from "./utils/format";
-
-import useLocalMesh    from "./hooks/useLocalMesh";
-import useRemoteMesh   from "./hooks/useRemoteMesh";
-import useFeatureData  from "./hooks/useFeatureData";
-
-import MeshCanvas         from "./components/MeshCanvas";
-import EmptyCanvas        from "./components/EmptyCanvas";
-import ResultCard         from "./components/ResultCard";
-import SplitMeshViewer    from "./components/SplitMeshViewer";
-import SplitFeatureViewer from "./components/SplitFeatureViewer";
-import FeatureMapView     from "./components/FeatureMapView";
-import FeatureControls    from "./components/FeatureControls";
+const defaults = { k: 10, mode: "shape", refine: true, embedder: "fused" };
+const sample = {
+  model_id: "FL-101",
+  name: "Фланец с буртом",
+  mesh_url: "/model/FL-101/mesh",
+};
+function IconButton({ label, children, ...props }) {
+  return (
+    <button title={label} aria-label={label} className="icon" {...props}>
+      {children}
+    </button>
+  );
+}
+function Catalog({ choose }) {
+  const [q, type] = useState(""),
+    [offset, move] = useState(0),
+    [data, set] = useState(),
+    [error, fail] = useState("");
+  useEffect(() => {
+    const ctrl = new AbortController();
+    request(
+      "/model?q=" + encodeURIComponent(q) + "&offset=" + offset + "&limit=24",
+      null,
+      ctrl.signal,
+    )
+      .then(set)
+      .catch((e) => {
+        if (!ctrl.signal.aborted) fail(e.message);
+      });
+    return () => ctrl.abort();
+  }, [offset, q]);
+  return (
+    <>
+      <div className="title">
+        <h1>
+          Каталог <em>{data?.count}</em>
+        </h1>
+        <input
+          type="search"
+          placeholder="Название или ID"
+          value={q}
+          onChange={(e) => {
+            move(0);
+            type(e.target.value);
+          }}
+        />
+      </div>
+      <p>Выберите деталь для поиска аналогов.</p>
+      <div className="catalog">
+        {data?.models.map((m) => (
+          <button key={m.model_id} className="panel" onClick={() => choose(m)}>
+            <Preview model={m} />
+            <strong>{m.name}</strong>
+            <small>
+              {m.model_id} · {m.n_faces.toLocaleString("ru-RU")} граней
+            </small>
+          </button>
+        ))}
+      </div>
+      {error || (data?.count === 0 && "Нет совпадений")}
+      {data?.count > 24 && (
+        <div className="line">
+          <button disabled={!offset} onClick={() => move(offset - 24)}>
+            Назад
+          </button>
+          <button
+            disabled={offset + 24 >= data.count}
+            onClick={() => move(offset + 24)}
+          >
+            Дальше
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
 
 export default function App() {
-  // ── upload + query state ───────────────────────────────
-  const [queryFile, setQueryFile] = useState(null);
-  const [dragging, setDragging]   = useState(false);
-  const fileInputRef = useRef(null);
-  const queryMesh = useLocalMesh();
-
-  // ── search state ───────────────────────────────────────
-  const [embedder, setEmbedder] = useState("fused");
-  const [k, setK]               = useState(20);
-  const [results, setResults]   = useState([]);
-  const [searching, setSearching] = useState(false);
-  const [searchInfo, setSearchInfo] = useState(null);
-
-  // ── compare state ──────────────────────────────────────
-  const [compareResult, setCompareResult] = useState(null);
-  const compareMesh = useRemoteMesh(
-    compareResult ? `${API_BASE}${compareResult.mesh_url}` : null
-  );
-  const [alignMatrix, setAlignMatrix] = useState(null);
-  const [alignInfo, setAlignInfo]     = useState(null);
-  const [aligning, setAligning]       = useState(false);
-  const [syncModelMove, setSyncModelMove] = useState(false);
-
-  // ── view modes ─────────────────────────────────────────
-  const [viewMode, setViewMode]       = useState("model");    // "model" | "features"
-  const [compareMode, setCompareMode] = useState("mesh");     // "mesh" | "features"
-  const comparing = !!compareResult;
-
-  // ── feature state ──────────────────────────────────────
-  const [featChannel, setFeatChannel]       = useState("SA");
-  const [featResolution, setFeatResolution] = useState(16);
-  const featQuery = useFeatureData({
-    file: queryFile,
-    resolution: featResolution,
-    enabled: viewMode === "features" || (comparing && compareMode === "features"),
+  const [page, go] = useState("search"),
+    [health, ready] = useState(),
+    [count, total] = useState(0);
+  const [query, setQuery] = useState(),
+    [run, setRun] = useState(),
+    [item, compare] = useState();
+  const [busy, wait] = useState(false),
+    [error, fail] = useState(""),
+    [settings, set] = useState(defaults);
+  const [tab, view] = useState("model"),
+    [advanced, toggle] = useState(false),
+    [wire, lines] = useState(false);
+  const [channel, setChannel] = useState("SA"),
+    [resolution, setResolution] = useState(16);
+  const [reset, resetCam] = useState(0),
+    [wide, expand] = useState(false),
+    [drag, dragging] = useState(false);
+  const upload = useRef(),
+    pending = useRef();
+  const mesh = useMesh(query?.file);
+  const feat = useFeatureData({
+    file: query?.file,
+    enabled: tab === "feat" && page === "search" && !item,
+    resolution,
   });
-  const featCompare = useFeatureData({
-    modelId: compareResult?.model_id,
-    resolution: featResolution,
-    enabled: comparing && compareMode === "features",
-  });
-
-  // ── feedback ───────────────────────────────────────────
-  const [feedbackComment, setFeedbackComment] = useState("");
-  const [feedbackStatus, setFeedbackStatus]   = useState(null);
-
-  // ── file handling ──────────────────────────────────────
-  const handleFile = useCallback(async (file) => {
-    if (!file) return;
-    setQueryFile(file);
-    setResults([]);
-    setCompareResult(null);
-    setAlignMatrix(null);
-    setAlignInfo(null);
-    await queryMesh.load(file);
-  }, [queryMesh]);
-
-  const onPickFile = () => fileInputRef.current?.click();
-  const onFileInput = (e) => handleFile(e.target.files?.[0]);
-  const onDragOver  = (e) => { e.preventDefault(); setDragging(true); };
-  const onDragLeave = (e) => { e.preventDefault(); setDragging(false); };
-  const onDrop = (e) => {
-    e.preventDefault();
-    setDragging(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) handleFile(f);
-  };
-
-  // ── search ─────────────────────────────────────────────
-  const runSearch = useCallback(async () => {
-    if (!queryFile) return;
-    setSearching(true);
-    setResults([]);
+  function navigate(id) {
+    go(id);
+    compare(null);
+    expand(false);
+    toggle(false);
+  }
+  async function start(input, opts = settings) {
+    if (!input) return;
+    pending.current?.abort();
+    const ctrl = new AbortController();
+    pending.current = ctrl;
+    const { signal } = ctrl;
+    navigate("search");
+    wait(true);
+    fail("");
+    setRun(null);
     try {
-      const form = new FormData();
-      form.append("file", queryFile);
-      form.append("k", String(k));
-      form.append("embedder", embedder);
-      const resp = await fetch(`${API_BASE}/search/upload`, {
-        method: "POST", body: form,
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const d = await resp.json();
-      setResults(d.results || []);
-      setSearchInfo({ embedder_used: d.embedder_used, n: d.n_results });
-    } catch (e) {
-      console.error(e);
-      setSearchInfo({ error: e.message });
-    } finally {
-      setSearching(false);
-    }
-  }, [queryFile, k, embedder]);
-
-  // ── compare ────────────────────────────────────────────
-  const handleCompare = useCallback((r) => {
-    setCompareResult(r);
-    setAlignMatrix(null);
-    setAlignInfo(null);
-  }, []);
-
-  // ── align ──────────────────────────────────────────────
-  const runAlign = useCallback(async () => {
-    if (!queryFile || !compareResult) return;
-    setAligning(true);
-    setAlignMatrix(null);
-    setAlignInfo(null);
-    try {
-      const form = new FormData();
-      form.append("source_file", queryFile);
-      form.append("target_model_id", compareResult.model_id);
-
-      // UI "sync model move" is camera/view sync only.
-      // Keep backend mesh alignment as full rigid alignment.
-      form.append("rotation_only", "false");
-
-      const resp = await fetch(`${API_BASE}/align`, {
-        method: "POST", body: form,
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const d = await resp.json();
-      setAlignMatrix(d.matrix);
-      setAlignInfo(d);
-    } catch (e) {
-      console.error(e);
-      setAlignInfo({ error: e.message });
-    } finally {
-      setAligning(false);
-    }
-  }, [queryFile, compareResult]);
-
-  // ── feedback ───────────────────────────────────────────
-  const saveFeedback = useCallback(async () => {
-    if (!queryFile || !compareResult) return;
-    setFeedbackStatus("sending");
-    try {
-      const form = new FormData();
-      form.append("query_file", queryFile);
-      form.append("metadata", JSON.stringify({
-        comment: feedbackComment,
-        comparison: {
-          target_model_id: compareResult.model_id,
-          score: compareResult.score,
-          embedder: searchInfo?.embedder_used,
-          sync_model_move: syncModelMove,
-          align: alignInfo
-            ? { rms_initial: alignInfo.rms_initial,
-                rms_final: alignInfo.rms_final,
-                iterations: alignInfo.iterations }
-            : null,
+      let next = input;
+      if (input.mesh_url) {
+        const r = await fetch(API_BASE + input.mesh_url, { signal });
+        if (!r.ok) throw Error("Не удалось получить модель из каталога");
+        const ext = r.headers.get("X-Mesh-Format") || "ply";
+        next = {
+          file: new File([await r.blob()], input.model_id + "." + ext),
+          title: input.name,
+          id: input.model_id,
+        };
+      }
+      if (signal.aborted) return;
+      if (next.file.size > 64 * 1024 * 1024)
+        throw Error("Максимальный размер файла 64 МБ");
+      if (next !== query) {
+        view("model");
+        lines(false);
+        resetCam((v) => v + 1);
+      }
+      setQuery(next);
+      const res = await request(
+        "/search/upload",
+        {
+          file: next.file,
+          ...opts,
+          ...(next.id ? { source_id: next.id } : {}),
         },
-      }));
-      const resp = await fetch(`${API_BASE}/feedback`, {
-        method: "POST", body: form,
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const d = await resp.json();
-      setFeedbackStatus({ ok: true, id: d.feedback_id });
-      setFeedbackComment("");
+        signal,
+      );
+      if (!signal.aborted) setRun({ ...res, ...opts });
     } catch (e) {
-      setFeedbackStatus({ error: e.message });
+      if (!signal.aborted) fail(e.message);
+    } finally {
+      if (!signal.aborted) wait(false);
     }
-  }, [queryFile, compareResult, feedbackComment, searchInfo, alignInfo, syncModelMove]);
-
-  // Clear feedback "sent" status after a few seconds.
+  }
+  const choose = (m) => {
+    set(defaults);
+    start(m, defaults);
+  };
   useEffect(() => {
-    if (feedbackStatus?.ok) {
-      const t = setTimeout(() => setFeedbackStatus(null), 3000);
-      return () => clearTimeout(t);
-    }
-  }, [feedbackStatus]);
-
-  // ── render ─────────────────────────────────────────────
+    const ctrl = new AbortController();
+    request("/health", null, ctrl.signal)
+      .then((h) => {
+        ready(h);
+        if (h.status !== "ok")
+          throw Error("Загрузите каталог и соберите индексы. См. README.");
+        if (h.demo && !pending.current) choose(sample);
+        return request("/model?limit=1", null, ctrl.signal);
+      })
+      .then((d) => total(d.count))
+      .catch((e) => {
+        if (!ctrl.signal.aborted) fail(e.message);
+      });
+    const escape = (e) => {
+      if (e.key === "Escape") {
+        compare(null);
+        expand(false);
+        toggle(false);
+      }
+    };
+    window.addEventListener("keydown", escape);
+    return () => {
+      ctrl.abort();
+      pending.current?.abort();
+      window.removeEventListener("keydown", escape);
+    };
+  }, []);
+  const add = (f) => {
+    if (f) start({ file: f, title: f.name });
+  };
+  const info = run?.query;
+  const warning = error || mesh.error || feat.error?.message;
   return (
-    <div className="app">
-      {/* ─── Sidebar ───────────────────────────────────── */}
-      <aside className="sidebar">
-        <h1>CADFind</h1>
-        <p className="tagline">Semantic search over ABC CAD parts.</p>
-
-        <section className="section">
-          <h2>1 · Upload mesh</h2>
-          <div
-            className={`drop-zone ${dragging ? "dragging" : ""}`}
-            onClick={onPickFile}
-            onDragOver={onDragOver}
-            onDragLeave={onDragLeave}
-            onDrop={onDrop}
-          >
-            <div className="preview">
-              {queryMesh.geometry ? (
-                <MeshCanvas
-                  geometry={queryMesh.geometry}
-                  spin
-                  camera={{ position: [0, 0, 2.5], fov: 45 }}
-                  controls={false}
-                />
-              ) : (
-                <EmptyCanvas icon="⬇">
-                  drag &amp; drop a .stl / .ply / .obj
-                </EmptyCanvas>
-              )}
-            </div>
-            <div className="hint">
-              {queryFile
-                ? <span className="filename">{queryFile.name}</span>
-                : "or click to browse"}
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".stl,.ply,.obj"
-              style={{ display: "none" }}
-              onChange={onFileInput}
-            />
-          </div>
-        </section>
-
-        <section className="section">
-          <h2>2 · Search</h2>
-          <div className="stack">
-            <select value={embedder} onChange={(e) => setEmbedder(e.target.value)}>
-              {EMBEDDERS.map((e) => (
-                <option key={e.value} value={e.value}>{e.label}</option>
-              ))}
-            </select>
-            <div className="row">
-              <label className="muted">k</label>
-              <input
-                type="number" min={1} max={100} value={k}
-                onChange={(e) => setK(parseInt(e.target.value, 10) || 1)}
-                style={{ width: 64 }}
-              />
+    <div
+      className="app"
+      onDragOver={(e) => {
+        e.preventDefault();
+        dragging(true);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragging(false);
+        add(e.dataTransfer.files[0]);
+      }}
+    >
+      <header>
+        <div className="wrap bar">
+          <button className="brand" onClick={() => navigate("search")}>
+            <span>
+              <Boxes />
+            </span>
+            CADFind
+          </button>
+          <nav>
+            {[
+              ["search", "Поиск", Search],
+              ["catalog", "Каталог", Layers],
+              ["scheme", "Архитектура", Network],
+            ].map(([id, title, I]) => (
               <button
-                className="primary"
-                onClick={runSearch}
-                disabled={!queryFile || searching}
-                style={{ flex: 1 }}
+                key={id}
+                className={page === id ? "current" : ""}
+                onClick={() => navigate(id)}
               >
-                {searching ? <span className="spinner" /> : "Search"}
+                <I />
+                {title}
               </button>
-            </div>
-            {searchInfo?.embedder_used && (
-              <div className="dim mono" style={{ fontSize: 11 }}>
-                {searchInfo.embedder_used} · {searchInfo.n} hits
-              </div>
-            )}
-            {searchInfo?.error && (
-              <div style={{ color: "var(--error)", fontSize: 11 }}>
-                {searchInfo.error}
-              </div>
-            )}
-          </div>
-        </section>
-
-        {comparing && (
-          <section className="section">
-            <h2>3 · Compare</h2>
-            <div className="compare-controls">
-              <label className="row" style={{ gap: 4 }}>
-                <input
-                  type="checkbox"
-                  checked={syncModelMove}
-                  onChange={(e) => setSyncModelMove(e.target.checked)}
-                />
-                <span>sync model move</span>
-              </label>
-              <button
-                className="primary"
-                onClick={runAlign}
-                disabled={aligning}
-              >
-                {aligning ? <span className="spinner" /> : "Align"}
-              </button>
-            </div>
-            {alignInfo && !alignInfo.error && (
-              <dl className="metric-row">
-                <dt>RMS init</dt> <dd>{fmtNum(alignInfo.rms_initial)}</dd>
-                <dt>RMS PCA</dt>  <dd>{fmtNum(alignInfo.rms_pca)}</dd>
-                <dt>RMS final</dt><dd>{fmtNum(alignInfo.rms_final)}</dd>
-                <dt>iters</dt>    <dd>{alignInfo.iterations}</dd>
-              </dl>
-            )}
-            {alignInfo?.error && (
-              <div style={{ color: "var(--error)", fontSize: 11 }}>
-                {alignInfo.error}
-              </div>
-            )}
-          </section>
-        )}
-
-        {comparing && (
-          <section className="section">
-            <h2>Feedback</h2>
-            <textarea
-              rows={3}
-              placeholder="what's right or wrong about this match?"
-              value={feedbackComment}
-              onChange={(e) => setFeedbackComment(e.target.value)}
-              style={{ width: "100%", resize: "vertical" }}
-            />
-            <button
-              className="ghost"
-              onClick={saveFeedback}
-              disabled={feedbackStatus === "sending"}
-              style={{ marginTop: 6, width: "100%" }}
-            >
-              {feedbackStatus === "sending"
-                ? <span className="spinner" />
-                : feedbackStatus?.ok
-                  ? `saved · ${feedbackStatus.id}`
-                  : "Save feedback"}
-            </button>
-            {feedbackStatus?.error && (
-              <div style={{ color: "var(--error)", fontSize: 11 }}>
-                {feedbackStatus.error}
-              </div>
-            )}
-          </section>
-        )}
-      </aside>
-
-      {/* ─── Main pane ───────────────────────────────── */}
-      <main className="main">
-        <div className="toolbar">
-          {!comparing && (
-            <div className="tabs">
-              <button
-                className={viewMode === "model" ? "active" : ""}
-                onClick={() => setViewMode("model")}
-              >Model</button>
-              <button
-                className={viewMode === "features" ? "active" : ""}
-                onClick={() => setViewMode("features")}
-              >Features</button>
-            </div>
-          )}
-          {comparing && (
-            <div className="tabs">
-              <button
-                className={compareMode === "mesh" ? "active" : ""}
-                onClick={() => setCompareMode("mesh")}
-              >Mesh compare</button>
-              <button
-                className={compareMode === "features" ? "active" : ""}
-                onClick={() => setCompareMode("features")}
-              >Feature compare</button>
-            </div>
-          )}
-
-          {((viewMode === "features" && !comparing) ||
-            (comparing && compareMode === "features")) && (
-            <FeatureControls
-              channel={featChannel}
-              setChannel={setFeatChannel}
-              resolution={featResolution}
-              setResolution={setFeatResolution}
-            />
-          )}
-
-          <div className="spacer" />
-
-          {comparing && (
-            <button className="ghost" onClick={() => {
-              setCompareResult(null);
-              setAlignMatrix(null);
-              setAlignInfo(null);
-            }}>← back to results</button>
-          )}
-        </div>
-
-        <div className="viewport">
-          {comparing ? (
-            compareMode === "mesh" ? (
-              <SplitMeshViewer
-                queryGeometry={queryMesh.geometry}
-                compareGeometry={compareMesh.geometry}
-                alignMatrix={alignMatrix}
-                leftLabel={`query · ${queryFile?.name ?? ""}`}
-                rightLabel={`match · ${compareResult.model_id}`}
-                syncEnabled={syncModelMove}
-              />
-            ) : (
-              <SplitFeatureViewer
-                queryData={featQuery.data}
-                compareData={featCompare.data}
-                queryGeometry={queryMesh.geometry}
-                compareGeometry={compareMesh.geometry}
-                channel={featChannel}
-                alignMatrix={alignMatrix}
-                queryLoading={featQuery.loading}
-                compareLoading={featCompare.loading}
-                syncEnabled={syncModelMove}
-              />
-            )
-          ) : viewMode === "model" ? (
-            queryMesh.geometry ? (
-              <MeshCanvas
-                geometry={queryMesh.geometry}
-                rig="hero"
-                shadows
-                camera={{ position: [0, 0, 3], fov: 50 }}
-              />
-            ) : (
-              <EmptyCanvas>upload a mesh to begin</EmptyCanvas>
-            )
-          ) : (
-            <FeatureMapView
-              data={featQuery.data}
-              geometry={queryMesh.geometry}
-              channel={featChannel}
-              loading={featQuery.loading}
-            />
-          )}
-        </div>
-
-        {results.length > 0 && (
-          <div className="results-strip">
-            {results.map((r) => (
-              <ResultCard
-                key={r.model_id}
-                result={r}
-                active={compareResult?.model_id === r.model_id}
-                onClick={handleCompare}
-              />
             ))}
+          </nav>
+          <div className="status">
+            <i className={health?.status === "ok" ? "online" : ""} />
+            {health?.status === "ok"
+              ? (health.demo ? "Демо" : "Каталог") +
+                " · " +
+                count.toLocaleString("ru-RU") +
+                " мод."
+              : "Нет индекса"}
           </div>
+        </div>
+      </header>
+      <input
+        type="file"
+        hidden
+        ref={upload}
+        accept=".stl,.obj,.ply,.stp,.step,.igs,.iges"
+        onChange={(e) => {
+          add(e.target.files[0]);
+          e.target.value = "";
+        }}
+      />
+      {drag && (
+        <div className="drop" onDragLeave={() => dragging(false)}>
+          Отпустите файл для поиска
+        </div>
+      )}
+      <main className="wrap">
+        {page === "catalog" ? (
+          <Catalog choose={choose} />
+        ) : page === "scheme" ? (
+          <>
+            <div className="title">
+              <h1>Архитектура CADFind</h1>
+              <a className="subtle" target="_blank" href="/project_scheme.svg">
+                Открыть схему <ArrowUpRight />
+              </a>
+            </div>
+            <div className="panel diagram">
+              <img
+                src="/project_scheme.svg"
+                alt="Схема индексации и поиска CADFind"
+              />
+            </div>
+          </>
+        ) : item ? (
+          <Compare
+            {...{
+              item,
+              query,
+              geometry: mesh.geometry,
+              choose,
+              run,
+              rank: run.results.indexOf(item) + 1,
+            }}
+            back={() => compare(null)}
+          />
+        ) : (
+          <>
+            <div className="title">
+              <h1>Поиск деталей</h1>
+              <div className="row">
+                {health?.demo && (
+                  <button className="subtle" onClick={() => choose(sample)}>
+                    <RotateCcw /> Пример
+                  </button>
+                )}
+                <button
+                  className="primary"
+                  onClick={() => upload.current.click()}
+                >
+                  <Upload /> Загрузить модель
+                </button>
+              </div>
+            </div>
+            {warning && (
+              <div className="error" role="alert">
+                {warning}
+              </div>
+            )}
+            <div className="columns">
+              <section className={"panel model " + (wide ? "wide" : "")}>
+                <div className="line modelhead">
+                  <span className="fileIcon">
+                    <FileBox />
+                  </span>
+                  <div className="file">
+                    <h2>{query?.title || "Исходная деталь"}</h2>
+                    <small>
+                      {query?.id ? query.file.name + "  ·  " : ""}
+                      {query
+                        ? (query.file.size / 1024).toFixed(0) + " КБ"
+                        : "PLY, STL, OBJ, STEP, IGES"}
+                    </small>
+                  </div>
+                  <div className="tabs">
+                    {[
+                      ["model", "Модель", Cuboid],
+                      ["feat", "Воксели", Boxes],
+                    ].map(([id, t, I]) => (
+                      <button
+                        key={id}
+                        onClick={() => view(id)}
+                        className={tab === id ? "on" : ""}
+                      >
+                        <I />
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {tab === "feat" && (
+                  <FeatureControls
+                    {...{ channel, setChannel, resolution, setResolution }}
+                  />
+                )}
+                <div className="viewport">
+                  {mesh.geometry ? (
+                    tab === "feat" ? (
+                      <FeatureMapView
+                        data={feat.data}
+                        geometry={mesh.geometry}
+                        channel={channel}
+                        loading={feat.loading}
+                      />
+                    ) : (
+                      <MeshCanvas
+                        key={reset}
+                        geometry={mesh.geometry}
+                        axis
+                        wire={wire}
+                      />
+                    )
+                  ) : mesh.loading ? (
+                    <div className="empty">Читаем модель…</div>
+                  ) : (
+                    <button
+                      className="empty"
+                      onClick={() => upload.current.click()}
+                    >
+                      <CloudUpload /> Перетащите деталь или выберите файл{" "}
+                      <small>PLY, OBJ, STL, STEP и IGES · до 64 МБ</small>
+                    </button>
+                  )}
+                  <div className="tools">
+                    <IconButton
+                      label={wide ? "Свернуть" : "На весь экран"}
+                      onClick={() => expand(!wide)}
+                    >
+                      {wide ? <X /> : <Expand />}
+                    </IconButton>
+                    {tab === "model" && (
+                      <>
+                        <IconButton
+                          label="Сетка"
+                          aria-pressed={wire}
+                          onClick={() => lines(!wire)}
+                        >
+                          <Grid3x3 />
+                        </IconButton>
+                        <IconButton
+                          label="Сбросить вид"
+                          onClick={() => resetCam((v) => v + 1)}
+                        >
+                          <RotateCcw />
+                        </IconButton>
+                      </>
+                    )}
+                  </div>
+                  {tab === "model" && mesh.geometry && (
+                    <div className="hint">
+                      <Mouse /> Вращение · Масштаб
+                    </div>
+                  )}
+                </div>
+                {info && (
+                  <div className="facts">
+                    <div>
+                      <small>Вершины</small>
+                      <strong>{info.vertices.toLocaleString("ru-RU")}</strong>
+                    </div>
+                    <div>
+                      <small>Грани</small>
+                      <strong>{info.faces.toLocaleString("ru-RU")}</strong>
+                    </div>
+                    <div>
+                      <small>
+                        Габариты
+                        {info.unit === "mm" ? ", мм" : ""}
+                      </small>
+                      <strong>
+                        {info.extents.map((x) => +x.toFixed(2)).join(" × ")}
+                      </strong>
+                    </div>
+                    <div>
+                      <small>Сетка</small>
+                      <strong>
+                        {info.watertight ? "Замкнутая" : "Открытая"}
+                      </strong>
+                    </div>
+                  </div>
+                )}
+                {info?.brep && (
+                  <p className="brep">
+                    {Object.entries(info.brep.surfaces)
+                      .map(([n, c]) => n + " × " + c)
+                      .join("  ·  ")}{" "}
+                    · {info.brep.area_mm2.toFixed(1)} мм² ·{" "}
+                    {info.brep.volume_mm3.toFixed(1)} мм³
+                  </p>
+                )}
+              </section>
+              <section className="panel results">
+                <div className="controls">
+                  <div className="row">
+                    <div className="select">
+                      <Shapes />
+                      <select
+                        aria-label="Режим поиска"
+                        value={settings.mode}
+                        onChange={(e) =>
+                          set({ ...settings, mode: e.target.value })
+                        }
+                      >
+                        {Object.entries(modes).map(([id, t]) => (
+                          <option key={id} value={id}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown />
+                    </div>
+                    <IconButton
+                      label="Параметры поиска"
+                      aria-pressed={advanced}
+                      onClick={() => toggle(!advanced)}
+                    >
+                      <Settings2 />
+                    </IconButton>
+                    <button
+                      className="primary"
+                      onClick={() => start(query)}
+                      disabled={!query || busy}
+                    >
+                      {busy ? <LoaderCircle className="spin" /> : <Search />}{" "}
+                      Найти
+                    </button>
+                  </div>
+                  {advanced && (
+                    <div className="options">
+                      <label>
+                        Признаки{" "}
+                        <select
+                          value={settings.embedder}
+                          disabled={settings.mode === "dimensions"}
+                          onChange={(e) =>
+                            set({ ...settings, embedder: e.target.value })
+                          }
+                        >
+                          {["fused", ...(health?.embedders || [])].map((id) => (
+                            <option key={id} value={id}>
+                              {labels[id]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Результатов{" "}
+                        <select
+                          value={settings.k}
+                          onChange={(e) =>
+                            set({ ...settings, k: +e.target.value })
+                          }
+                        >
+                          {[5, 10, 20, 50, 100].map((n) => (
+                            <option key={n}>{n}</option>
+                          ))}
+                        </select>
+                      </label>
+                      {["shape", "features"].includes(settings.mode) && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={settings.refine}
+                            onChange={(e) =>
+                              set({ ...settings, refine: e.target.checked })
+                            }
+                          />{" "}
+                          Уточнить первые 20 по поверхности
+                        </label>
+                      )}
+                    </div>
+                  )}
+                  {settings.mode === "dimensions" && (
+                    <p>Размеры загруженной сетки считаются заданными в мм.</p>
+                  )}
+                </div>
+                <div className="line resulthead">
+                  <h2>Похожие детали {run && <em>{run.n_results}</em>}</h2>
+                  {run && (
+                    <small title={JSON.stringify(run.timings_ms)}>
+                      <Clock3 /> {Math.round(run.timings_ms.total)} мс
+                    </small>
+                  )}
+                </div>
+                <div
+                  className="list"
+                  key={run?.timings_ms.total}
+                  aria-live="polite"
+                >
+                  {busy ? (
+                    <div className="empty">
+                      <LoaderCircle className="spin" /> Сопоставляем геометрию…
+                    </div>
+                  ) : !run ? (
+                    <div className="empty">
+                      <FolderOpen />
+                      Загрузите модель или выберите её в каталоге
+                    </div>
+                  ) : !run.results.length ? (
+                    <div className="empty">
+                      Совпадений нет. Попробуйте поиск по форме.
+                    </div>
+                  ) : (
+                    run.results.map((r, i) => (
+                      <div key={r.model_id}>
+                        {i === 20 && run.results[0].geometry && (
+                          <p>Далее по дескрипторам</p>
+                        )}
+                        <ResultCard result={r} onClick={() => compare(r)} />
+                      </div>
+                    ))
+                  )}
+                </div>
+                {run && (
+                  <div className="resultfoot">
+                    <ScanLine />
+                    {modes[run.mode]} ·{" "}
+                    {run.results[0]?.geometry
+                      ? "FAISS + ICP"
+                      : run.mode === "dimensions"
+                        ? "мм"
+                        : labels[run.embedder]}
+                    <span>Оценка сходства</span>
+                  </div>
+                )}
+              </section>
+            </div>
+            <div className="footnote">
+              <Box /> Перетащите файл в окно или выберите деталь в каталоге{" "}
+              <span>STL · PLY · OBJ · STEP · IGES</span>
+            </div>
+          </>
         )}
       </main>
     </div>

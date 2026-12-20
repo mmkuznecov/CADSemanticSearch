@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # System libs needed by deps:
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-        libgomp1 libgl1 libglib2.0-0 p7zip-full build-essential \
+        libgomp1 libgl1 libxrender1 libxext6 libglib2.0-0 p7zip-full build-essential \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -u 1000 app
 
@@ -15,14 +15,15 @@ WORKDIR /app
 
 # Install Python deps first, from a minimal package skeleton, so this
 # layer caches when only source changes.
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md all_v00.txt ./
 COPY common/__init__.py    common/__init__.py
 COPY api/__init__.py       api/__init__.py
 COPY dataset/__init__.py   dataset/__init__.py
 COPY embedders/__init__.py embedders/__init__.py
 COPY indexer/__init__.py   indexer/__init__.py
 COPY scripts/__init__.py   scripts/__init__.py
-RUN pip install .
+COPY evaluation/__init__.py evaluation/__init__.py
+RUN pip install ".[cad]"
 
 # Now the actual source. Edits below only invalidate these layers.
 COPY --chown=app:app common/    ./common/
@@ -31,17 +32,14 @@ COPY --chown=app:app dataset/   ./dataset/
 COPY --chown=app:app embedders/ ./embedders/
 COPY --chown=app:app indexer/   ./indexer/
 COPY --chown=app:app scripts/   ./scripts/
+COPY --chown=app:app evaluation/ ./evaluation/
 
 # /app/data is the bind-mount target — pre-create and chown so the
 # non-root app user can write to it.
 RUN mkdir -p /app/data && chown -R app:app /app
 
 # Defaults that match api/main.py's getenv() calls.
-ENV PROCESSED_DIR=/app/data/processed \
-    INDEX_DIR=/app/data/index \
-    DB_PATH=/app/data/catalogue.db \
-    POINTCLOUDS_DIR=/app/data/processed/pointclouds \
-    FEEDBACK_DIR=/app/data/feedback
+ENV CAD_DATA=/app/data
 
 USER app
 EXPOSE 8000

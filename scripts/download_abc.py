@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
+import re
 from pathlib import Path
 
 import requests
@@ -49,6 +49,12 @@ def parse_url_list(path: Path) -> dict[tuple[str, int], str]:
             if not line or line.startswith("#"):
                 continue
             parts = line.split()
+            if len(parts) == 2:
+                url, filename = parts
+                match = re.fullmatch(r"abc_(\d+)_(\w+)_v\d+\.7z", filename)
+                if match:
+                    out[(match[2].lower(), int(match[1]))] = url
+                continue
             if len(parts) < 3:
                 continue
             try:
@@ -78,7 +84,13 @@ def download_with_resume(url: str, dest: Path, chunk_size: int = 1 << 20):
         mode = "ab"
 
     with requests.get(url, headers=headers, stream=True, timeout=60) as resp:
+        if resp.status_code == 416 and resp.headers.get("Content-Range") == f"bytes */{existing}":
+            return
         if resp.status_code in (200, 206):
+            if resp.status_code == 200:
+                mode, existing = "wb", 0
+            elif not resp.headers.get("Content-Range", "").startswith(f"bytes {existing}-"):
+                raise RuntimeError("Server returned the wrong byte range")
             total = int(resp.headers.get("Content-Length", 0))
             if resp.status_code == 206:
                 total += existing
@@ -97,9 +109,7 @@ def download_with_resume(url: str, dest: Path, chunk_size: int = 1 << 20):
                     fh.write(piece)
                     bar.update(len(piece))
         else:
-            raise RuntimeError(
-                f"HTTP {resp.status_code} fetching {url}: {resp.text[:200]}"
-            )
+            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}: {resp.text[:200]}")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -118,33 +128,33 @@ def main():
     parser.add_argument(
         "--urls",
         default="all_v00.txt",
-        help="Path to chunk url-list file (format: idx fmt url)",
+        help="Path to chunk url-list file (format: url filename or idx fmt url)",
     )
     parser.add_argument("--out", default="data/raw", help="Output dir")
     parser.add_argument("--formats", nargs="+", default=["obj", "feat"])
     parser.add_argument(
         "--chunks", nargs="+", type=int, required=True, help="Chunk indices to fetch"
     )
-    parser.add_argument(
-        "--dry-run", action="store_true", help="Print URLs without downloading"
-    )
+    parser.add_argument("--dry-run", action="store_true", help="Print URLs without downloading")
     args = parser.parse_args()
 
     urls = parse_url_list(Path(args.urls))
     if not urls:
         log.error(f"No URLs parsed from {args.urls}")
-        return
+        raise SystemExit(1)
 
+    failed = False
     out_root = Path(args.out)
 
     for fmt in args.formats:
         for idx in args.chunks:
             key = (fmt, idx)
             if key not in urls:
+                failed = True
                 log.warning(f"No URL for chunk {idx} format '{fmt}' — skipping")
                 continue
             url = urls[key]
-            name = os.path.basename(url.split("?")[0])
+            name = f"abc_{idx:04d}_{fmt}_v00.7z"
             dest = out_root / fmt / name
 
             if args.dry_run:
@@ -155,7 +165,10 @@ def main():
                 log.info(f"Downloading {url} → {dest}")
                 download_with_resume(url, dest)
             except Exception as e:
+                failed = True
                 log.error(f"Failed: {url}: {e}")
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 
 def sample_points(mesh: trimesh.Trimesh, n: int = 4096) -> np.ndarray:
     """Plain uniform surface sample, returns (n, 3) float32."""
-    pts, _ = trimesh.sample.sample_surface(mesh, n)
+    pts, _ = trimesh.sample.sample_surface(mesh, n, seed=42)
     return pts.astype(np.float32)
 
 
@@ -36,7 +36,7 @@ def sample_points_with_normals(
     If `normalize` is 'sphere', recenters pts and scales to unit sphere
     AFTER sampling (in-place on the local copy).
     """
-    pts, face_idx = trimesh.sample.sample_surface(mesh, n)
+    pts, face_idx = trimesh.sample.sample_surface(mesh, n, seed=42)
     pts = pts.astype(np.float32)
     normals = mesh.face_normals[face_idx].astype(np.float32)
     normals /= np.linalg.norm(normals, axis=1, keepdims=True) + 1e-8

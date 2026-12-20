@@ -18,10 +18,11 @@ and fpsample, and isn't needed for plain embedding/indexing flows.
 Import it explicitly if you need `align_meshes` / `load_points_by_id`.
 """
 
-from .base import BaseEmbedder, EmbedderRegistry, FusedEmbedder
-
 # Side-effect imports — each module registers its embedders on import.
-from . import physics  # noqa: F401  (Minkowski, ShapeDist, SH, Global, Yarotsky)
-from . import hunyuan3d  # noqa: F401  (gracefully degrades without hy3dgen)
+from . import (
+    hunyuan3d,  # noqa: F401  (gracefully degrades without hy3dgen)
+    physics,  # noqa: F401  (Minkowski, ShapeDist, SH, Global, Yarotsky)
+)
+from .base import BaseEmbedder, EmbedderRegistry, FusedEmbedder
 
 __all__ = ["BaseEmbedder", "EmbedderRegistry", "FusedEmbedder"]

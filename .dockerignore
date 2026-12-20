@@ -24,3 +24,6 @@ docker-compose*.yml
 # Markdown except the README.
 *.md
 !README.md
+.venv/
+.ruff_cache/
+.pytest_cache/

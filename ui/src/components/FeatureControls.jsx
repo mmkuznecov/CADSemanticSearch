@@ -10,8 +10,10 @@ import {
  * Renders a hint paragraph for the active channel below.
  */
 export default function FeatureControls({
-  channel, setChannel,
-  resolution, setResolution,
+  channel,
+  setChannel,
+  resolution,
+  setResolution,
 }) {
   return (
     <div>
@@ -22,7 +24,9 @@ export default function FeatureControls({
           aria-label="Voxel resolution"
         >
           {FEAT_RES_OPTIONS.map((r) => (
-            <option key={r} value={r}>{r}³ voxels</option>
+            <option key={r} value={r}>
+              {r}³
+            </option>
           ))}
         </select>
 

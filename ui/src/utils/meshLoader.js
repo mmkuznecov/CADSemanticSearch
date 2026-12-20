@@ -1,90 +1,71 @@
-// Single source of truth for loading meshes into a normalised
-// BufferGeometry. Used by useLocalMesh (uploaded files) and
-// useRemoteMesh (catalogue model fetches).
-//
-// The normalisation MUST match server-side common.normalize.for_display
-// so that /align matrices apply cleanly to the geometry.
-//
 import * as THREE from "three";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { PLYLoader } from "three/addons/loaders/PLYLoader.js";
+import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
+import {
+  mergeGeometries,
+  toCreasedNormals,
+} from "three/addons/utils/BufferGeometryUtils.js";
+import { API_BASE, DISPLAY_MAX_DIM } from "../constants";
 
-import { DISPLAY_MAX_DIM } from "../constants";
-
-/** Build the right loader instance for a given format string. */
-function makeLoader(format) {
-  switch (format) {
-    case "ply": return new PLYLoader();
-    case "stl": return new STLLoader();
-    default:    return new STLLoader();
-  }
-}
-
-/**
- * Parse a raw ArrayBuffer into a normalised BufferGeometry.
- *
- *  1. Decode with the appropriate loader.
- *  2. Compute vertex normals (most STL/PLYs ship without them).
- *  3. .center() — translate so bbox centre sits at the origin.
- *     IMPORTANT: this uses BBOX center, matching common.normalize.for_display.
- *  4. Uniform scale so the longest bbox edge = DISPLAY_MAX_DIM.
- *
- * Returns the same geometry, mutated.
- */
-export function parseGeometry(buffer, format /* "stl" | "ply" */) {
-  const loader = makeLoader(format);
-  const geo = loader.parse(buffer);
-  geo.computeVertexNormals();
-  geo.center();
-
-  // bbox-based uniform scale
-  geo.computeBoundingBox();
-  const sz = new THREE.Vector3();
-  geo.boundingBox.getSize(sz);
-  const maxDim = Math.max(sz.x, sz.y, sz.z);
-  if (maxDim > 0) {
-    const s = DISPLAY_MAX_DIM / maxDim;
-    geo.scale(s, s, s);
-  }
-  // refresh derived caches after the scale
-  geo.computeBoundingBox();
-  geo.computeBoundingSphere();
-  return geo;
-}
-
-/** Sniff the format from response headers or URL extension. */
-function detectFormat(response, url) {
-  const hdr = response?.headers?.get?.("X-Mesh-Format");
-  if (hdr) return hdr.toLowerCase();
-  const ctype = response?.headers?.get?.("Content-Type") || "";
-  if (ctype.includes("ply")) return "ply";
-  if (ctype.includes("stl")) return "stl";
-  if (url) {
-    const m = url.match(/\.(stl|ply|obj)(?:\?|$)/i);
-    if (m) return m[1].toLowerCase();
-  }
-  return "stl";
-}
-
-/** Fetch from URL, parse, normalise. */
-export async function loadGeometryFromUrl(url, { signal } = {}) {
-  const resp = await fetch(url, { signal });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
-  const fmt = detectFormat(resp, url);
-  const buf = await resp.arrayBuffer();
-  return parseGeometry(buf, fmt);
-}
-
-/** Parse, normalise an in-memory uploaded File. */
-export function loadGeometryFromFile(file) {
-  return new Promise((resolve, reject) => {
-    const ext = (file.name.split(".").pop() || "stl").toLowerCase();
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try { resolve(parseGeometry(e.target.result, ext)); }
-      catch (err) { reject(err); }
-    };
-    reader.onerror = () => reject(new Error("FileReader failed"));
-    reader.readAsArrayBuffer(file);
+function readObj(buffer) {
+  const root = new OBJLoader().parse(new TextDecoder().decode(buffer));
+  root.updateMatrixWorld(true);
+  const parts = [];
+  root.traverse((obj) => {
+    if (!obj.isMesh) return;
+    const g = obj.geometry.index ? obj.geometry.toNonIndexed() : obj.geometry;
+    const part = new THREE.BufferGeometry();
+    part.setAttribute("position", g.getAttribute("position").clone());
+    parts.push(part.applyMatrix4(obj.matrixWorld));
   });
+  if (!parts.length) throw Error("OBJ не содержит поверхностей");
+  return mergeGeometries(parts);
+}
+
+export function parseGeometry(buffer, format) {
+  let g;
+  if (format === "ply") g = new PLYLoader().parse(buffer);
+  else if (format === "stl") g = new STLLoader().parse(buffer);
+  else if (format === "obj") g = readObj(buffer);
+  else throw Error("Неизвестный формат модели");
+  if (!g.attributes.position?.count) throw Error("Пустая модель");
+  g.center();
+  g.computeBoundingBox();
+  const size = g.boundingBox.getSize(new THREE.Vector3());
+  const max = Math.max(...size.toArray());
+  if (!Number.isFinite(max) || max <= 0) throw Error("Некорректная геометрия");
+  g.scale(...Array(3).fill(DISPLAY_MAX_DIM / max));
+  if (g.attributes.position.count < 90000) g = toCreasedNormals(g, Math.PI / 5);
+  else g.computeVertexNormals();
+  g.computeBoundingSphere();
+  return g;
+}
+
+export async function loadGeometryFromUrl(url, { signal } = {}) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw Error("Не удалось загрузить модель");
+  const type =
+    response.headers.get("X-Mesh-Format") ||
+    response.headers.get("Content-Type")?.match(/ply|stl|obj/i)?.[0] ||
+    url.split(".").pop();
+  return parseGeometry(await response.arrayBuffer(), type.toLowerCase());
+}
+
+export async function loadGeometryFromFile(file, signal) {
+  const ext = file.name.split(".").pop().toLowerCase();
+  if (["stp", "step", "igs", "iges"].includes(ext)) {
+    const body = new FormData();
+    body.append("file", file);
+    const resp = await fetch(API_BASE + "/features/preview", {
+      method: "POST",
+      body,
+      signal,
+    });
+    if (!resp.ok) throw Error((await resp.json()).detail);
+    return parseGeometry(await resp.arrayBuffer(), "ply");
+  }
+  const buf = await file.arrayBuffer();
+  signal.throwIfAborted();
+  return parseGeometry(buf, ext);
 }

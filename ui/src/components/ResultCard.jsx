@@ -1,51 +1,69 @@
-import useRemoteMesh from "../hooks/useRemoteMesh";
-import MeshCanvas from "./MeshCanvas";
-import EmptyCanvas from "./EmptyCanvas";
-import { fmtNum, fmtInt } from "../utils/format";
+import { useRef, useEffect, useState } from "react";
+import { ChevronRight, Box } from "lucide-react";
 import { API_BASE } from "../constants";
+import { cached, thumbnail } from "../utils/studio";
+import { loadGeometryFromUrl } from "../utils/meshLoader";
 
-/**
- * One search result. Auto-fetches the thumbnail mesh via useRemoteMesh
- * and shows it in a small spinning MeshCanvas with no orbit controls.
- *
- * onClick goes to the parent — typically promotes this result to the
- * compare view.
- */
-export default function ResultCard({ result, active = false, onClick }) {
-  const meshUrl = result.mesh_url ? `${API_BASE}${result.mesh_url}` : null;
-  const { geometry, loading } = useRemoteMesh(meshUrl);
-
+export function Preview({ model }) {
+  const ref = useRef();
+  const url = API_BASE + model.mesh_url;
+  const [src, set] = useState(cached(url));
+  useEffect(() => {
+    if (cached(url)) {
+      set(cached(url));
+      return;
+    }
+    const abort = new AbortController();
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      loadGeometryFromUrl(url, { signal: abort.signal })
+        .then((g) => {
+          try {
+            if (!abort.signal.aborted) set(thumbnail(url, g));
+          } finally {
+            g.dispose();
+          }
+        })
+        .catch(() => {});
+    });
+    observer.observe(ref.current);
+    return () => {
+      observer.disconnect();
+      abort.abort();
+    };
+  }, [url]);
   return (
-    <div
-      className={`result-card ${active ? "active" : ""}`}
-      onClick={() => onClick?.(result)}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => { if (e.key === "Enter") onClick?.(result); }}
-      title={result.model_id}
-    >
-      <div className="thumb">
-        {geometry ? (
-          <MeshCanvas
-            geometry={geometry}
-            spin
-            camera={{ position: [0, 0, 2.6], fov: 45 }}
-            controls={false}
-            background="#0d0d14"
-          />
-        ) : (
-          <EmptyCanvas icon={loading ? "⏳" : "⬡"} style={{ height: "100%" }}>
-            {loading ? "loading…" : "no preview"}
-          </EmptyCanvas>
-        )}
-      </div>
-      <div className="meta mono">
-        <div className="id">{result.model_id}</div>
-        <div className="score">score {fmtNum(result.score)}</div>
-        <div className="stat">
-          {fmtInt(result.n_vertices)} v · {fmtInt(result.n_faces)} f
-        </div>
-      </div>
+    <div ref={ref} className="preview">
+      {src ? <img src={src} alt="" /> : <Box size={24} />}
     </div>
+  );
+}
+
+export default function ResultCard({ result: r, onClick }) {
+  return (
+    <button className="result" onClick={onClick}>
+      <Preview model={r} />
+      <span className="result-copy">
+        <strong>{r.name}</strong>
+        <small>
+          {r.model_id} <i /> {r.n_faces.toLocaleString("ru-RU")} граней
+        </small>
+      </span>
+      <span
+        className="score"
+        title={
+          r.geometry
+            ? "После уточнения по поверхности"
+            : "Оценка по дескрипторам"
+        }
+      >
+        {r.score.toFixed(3)}
+        <span>
+          <b style={{ width: Math.max(0, r.score) * 100 + "%" }} />
+        </span>
+      </span>
+      <ChevronRight size={17} />
+    </button>
   );
 }

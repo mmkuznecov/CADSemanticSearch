@@ -29,8 +29,10 @@ services:
       - ./data:/app/data
     environment:
       HF_TOKEN: ${HF_TOKEN:-}
-    entrypoint: ["python", "-m", "scripts.pull_from_hf"]
-    command:
+    entrypoint:
+      - python
+      - -m
+      - scripts.pull_from_hf
       - --repo
       - mmkuznecov/cad-search-50k
       - --dst

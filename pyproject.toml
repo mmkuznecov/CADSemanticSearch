@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cad-search"
-version = "0.5.0"
+version = "0.6.0"
 description = "Semantic search over CAD models (ABC dataset)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,7 +14,8 @@ dependencies = [
   # ── core
   "numpy>=1.24",
   "scipy>=1.10",
-  "trimesh>=4.0",
+  "manifold3d>=3.0",
+  "trimesh>=4.5",
   "pyyaml>=6.0",
   "tqdm>=4.65",
 
@@ -27,7 +28,7 @@ dependencies = [
   "python-multipart>=0.0.9",
 
   # ── dataset extraction
-  "py7zr>=0.21",
+  "py7zr>=1.0",
   "requests>=2.31",
 
   # ── parallelism + perf
@@ -41,6 +42,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cad = ["cadquery-ocp-novtk>=7.8"]
 viz = [
   "matplotlib>=3.7",
   "umap-learn>=0.5",
@@ -70,13 +72,14 @@ all = [
 [dependency-groups]
 dev = [
   "pytest>=7.4",
+  "httpx>=0.27",
   "ruff>=0.4",
 ]
 
 [tool.hatch.build.targets.wheel]
 # Listing each package explicitly avoids accidentally bundling scripts/
 # or ui/ into the wheel.
-packages = ["common", "api", "dataset", "embedders", "indexer", "scripts"]
+packages = ["common", "api", "dataset", "embedders", "indexer", "scripts", "evaluation"]
 
 [tool.ruff]
 line-length = 100

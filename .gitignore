@@ -177,10 +177,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
-package-lock.json
 
 # Dataset & model data
-data*/
+/data/
 *.7z
 *.zip
 *.tar.gz
@@ -201,7 +200,6 @@ Thumbs.db
 *.swp
 *.swo
 
-uv.lock
 
 .env.production
 
