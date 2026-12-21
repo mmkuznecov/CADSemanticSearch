@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import useCameraSync from "../hooks/useCameraSync";
 import MeshCanvas from "./MeshCanvas";
 import EmptyCanvas from "./EmptyCanvas";
 
@@ -17,16 +17,7 @@ export default function SplitMeshViewer({
   leftLabel = "query",
   rightLabel = "match",
 }) {
-  const [sharedView, setSharedView] = useState(null);
-
-  useEffect(() => {
-    if (!syncEnabled) setSharedView(null);
-  }, [syncEnabled]);
-
-  const sync = useMemo(
-    () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
-    [sharedView, syncEnabled],
-  );
+  const sync = useCameraSync(syncEnabled);
 
   return (
     <div className="split">
@@ -37,7 +28,6 @@ export default function SplitMeshViewer({
             geometry={queryGeometry}
             matrix={alignMatrix}
             sync={sync}
-            rig="soft"
           />
         ) : (
           <EmptyCanvas>Загружаем деталь…</EmptyCanvas>
@@ -46,7 +36,7 @@ export default function SplitMeshViewer({
       <div className="pane">
         <div className="pane-label">{rightLabel}</div>
         {compareGeometry ? (
-          <MeshCanvas geometry={compareGeometry} sync={sync} rig="soft" />
+          <MeshCanvas geometry={compareGeometry} sync={sync} />
         ) : (
           <EmptyCanvas>Загружаем деталь…</EmptyCanvas>
         )}

@@ -8,12 +8,12 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/search":   { target: API_PROXY, changeOrigin: true },
-      "/model":    { target: API_PROXY, changeOrigin: true },
+      "/search": { target: API_PROXY, changeOrigin: true },
+      "/model": { target: API_PROXY, changeOrigin: true },
       "/features": { target: API_PROXY, changeOrigin: true },
-      "/align":    { target: API_PROXY, changeOrigin: true },
+      "/align": { target: API_PROXY, changeOrigin: true },
       "/feedback": { target: API_PROXY, changeOrigin: true },
-      "/health":   { target: API_PROXY, changeOrigin: true },
+      "/health": { target: API_PROXY, changeOrigin: true },
     },
   },
 });

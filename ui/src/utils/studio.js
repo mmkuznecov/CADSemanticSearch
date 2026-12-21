@@ -25,7 +25,7 @@ function reflectionMap() {
   t.needsUpdate = true;
   return t;
 }
-export const environment = reflectionMap();
+const environment = reflectionMap();
 export const steel = {
   color: "#9caec6",
   metalness: 0.62,

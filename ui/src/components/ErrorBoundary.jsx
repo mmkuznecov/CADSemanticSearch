@@ -14,7 +14,6 @@ export default class ErrorBoundary extends Component {
     return { hasError: true, message: err?.message || String(err) };
   }
   componentDidCatch(err, info) {
-    // eslint-disable-next-line no-console
     console.error("ErrorBoundary caught:", err, info);
   }
   render() {

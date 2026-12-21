@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { API_BASE } from "../constants";
+import { request } from "../utils/api";
 
 /**
  * Fetch /features/voxelize (uploaded file) or /features/voxelize_by_id
@@ -23,57 +23,33 @@ export default function useFeatureData({ file, modelId, resolution, enabled }) {
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || (!file && !modelId)) {
       setData(null);
-      return;
-    }
-    if (!file && !modelId) {
-      setData(null);
+      setError(null);
+      setLoading(false);
       return;
     }
 
     const ctrl = new AbortController();
-    let cancelled = false;
     setLoading(true);
     setData(null);
     setError(null);
 
-    const form = new FormData();
-    form.append("resolution", String(resolution));
-
-    let endpoint;
-    if (file) {
-      form.append("file", file);
-      endpoint = "/features/voxelize";
-    } else {
-      form.append("model_id", modelId);
-      endpoint = "/features/voxelize_by_id";
-    }
-
-    fetch(`${API_BASE}${endpoint}`, {
-      method: "POST",
-      body: form,
-      signal: ctrl.signal,
-    })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
+    request(
+      file ? "/features/voxelize" : "/features/voxelize_by_id",
+      file ? { file, resolution } : { model_id: modelId, resolution },
+      ctrl.signal,
+    )
       .then((d) => {
-        if (!cancelled) setData(d);
+        if (!ctrl.signal.aborted) setData(d);
       })
       .catch((err) => {
-        if (cancelled || err?.name === "AbortError") return;
-        setError(err);
+        if (!ctrl.signal.aborted) setError(err);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-    };
+    return () => ctrl.abort();
   }, [enabled, file, modelId, resolution]);
 
   return { data, loading, error };

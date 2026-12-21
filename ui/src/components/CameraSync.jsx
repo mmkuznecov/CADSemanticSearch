@@ -16,8 +16,15 @@ import * as THREE from "three";
  *   setSharedView : (state) => void
  *   enabled       : boolean — turn off to decouple this canvas
  */
-export default function CameraSync({ sharedView, setSharedView, enabled = true }) {
-  const { camera, controls } = useThree(({ camera, controls }) => ({ camera, controls }));
+export default function CameraSync({
+  sharedView,
+  setSharedView,
+  enabled = true,
+}) {
+  const { camera, controls } = useThree(({ camera, controls }) => ({
+    camera,
+    controls,
+  }));
   const applyingRef = useRef(false);
 
   // Push outgoing changes.
@@ -55,7 +62,9 @@ export default function CameraSync({ sharedView, setSharedView, enabled = true }
     controls.update();
     // release on the next microtask so OrbitControls' own 'change'
     // event (which our handler ignores while applying) has fired first.
-    queueMicrotask(() => { applyingRef.current = false; });
+    queueMicrotask(() => {
+      applyingRef.current = false;
+    });
   }, [enabled, sharedView, controls, camera]);
 
   return null;

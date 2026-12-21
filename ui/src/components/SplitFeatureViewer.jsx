@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import useCameraSync from "../hooks/useCameraSync";
 import FeatureMapView from "./FeatureMapView";
 
 /**
@@ -20,16 +20,7 @@ export default function SplitFeatureViewer({
   queryLoading = false,
   compareLoading = false,
 }) {
-  const [sharedView, setSharedView] = useState(null);
-
-  useEffect(() => {
-    if (!syncEnabled) setSharedView(null);
-  }, [syncEnabled]);
-
-  const sync = useMemo(
-    () => (syncEnabled ? { sharedView, setSharedView, enabled: true } : null),
-    [sharedView, syncEnabled],
-  );
+  const sync = useCameraSync(syncEnabled);
 
   return (
     <div className="split">

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useCallback, useState, useRef, useEffect } from "react";
 import {
   Box,
   Boxes,
@@ -184,54 +184,60 @@ export default function App() {
     enabled: tab === "feat" && page === "search" && !item,
     resolution,
   });
-  function navigate(id) {
+  const navigate = useCallback((id) => {
     go(id);
     compare(null);
     expand(false);
     toggle(false);
-  }
-  async function start(input, opts = settings) {
-    if (!input) return;
-    pending.current?.abort();
-    const ctrl = new AbortController();
-    pending.current = ctrl;
-    const { signal } = ctrl;
-    navigate("search");
-    wait(true);
-    fail("");
-    setRun(null);
-    try {
-      const next = input.mesh_url ? await catalogQuery(input, signal) : input;
-      if (signal.aborted) return;
-      if (next.file.size > 64 * 1024 * 1024)
-        throw Error("Максимальный размер файла 64 МБ");
-      if (next !== query) {
-        view("model");
-        lines(false);
-        resetCam((v) => v + 1);
+  }, []);
+  const start = useCallback(
+    async (input, opts = settings) => {
+      if (!input) return;
+      pending.current?.abort();
+      const ctrl = new AbortController();
+      pending.current = ctrl;
+      const { signal } = ctrl;
+      navigate("search");
+      wait(true);
+      fail("");
+      setRun(null);
+      try {
+        const next = input.mesh_url ? await catalogQuery(input, signal) : input;
+        if (signal.aborted) return;
+        if (next.file.size > 64 * 1024 * 1024)
+          throw Error("Максимальный размер файла 64 МБ");
+        if (next !== query) {
+          view("model");
+          lines(false);
+          resetCam((v) => v + 1);
+        }
+        setQuery(next);
+        const params = searchParams(opts, next.id);
+        const res = await request(
+          "/search/upload",
+          {
+            file: next.file,
+            ...params,
+            ...(next.id ? { source_id: next.id } : {}),
+          },
+          signal,
+        );
+        if (!signal.aborted) setRun({ ...res, ...params });
+      } catch (e) {
+        if (!signal.aborted) fail(e.message);
+      } finally {
+        if (!signal.aborted) wait(false);
       }
-      setQuery(next);
-      const params = searchParams(opts, next.id);
-      const res = await request(
-        "/search/upload",
-        {
-          file: next.file,
-          ...params,
-          ...(next.id ? { source_id: next.id } : {}),
-        },
-        signal,
-      );
-      if (!signal.aborted) setRun({ ...res, ...params });
-    } catch (e) {
-      if (!signal.aborted) fail(e.message);
-    } finally {
-      if (!signal.aborted) wait(false);
-    }
-  }
-  const choose = (m, options = defaults) => {
-    set(options);
-    start(m, options);
-  };
+    },
+    [navigate, settings, query],
+  );
+  const choose = useCallback(
+    (m, options = defaults) => {
+      set(options);
+      start(m, options);
+    },
+    [start],
+  );
   useEffect(() => {
     const ctrl = new AbortController();
     request("/health", null, ctrl.signal)
@@ -267,7 +273,7 @@ export default function App() {
       !pending.current
     )
       choose(sample);
-  }, [page, health]);
+  }, [page, health, choose]);
   const add = (f) => {
     if (f) start({ file: f, title: f.name });
   };

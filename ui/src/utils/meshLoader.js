@@ -23,7 +23,7 @@ function readObj(buffer) {
   return mergeGeometries(parts);
 }
 
-export function parseGeometry(buffer, format) {
+function parseGeometry(buffer, format) {
   let g;
   if (format === "ply") g = new PLYLoader().parse(buffer);
   else if (format === "stl") g = new STLLoader().parse(buffer);

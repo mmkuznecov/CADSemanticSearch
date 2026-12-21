@@ -89,7 +89,9 @@ test("CADFind demo search, ranking controls and search modes", async (t) => {
   assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth));
   assert.ok(
     await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
+      () =>
+        globalThis.document.documentElement.scrollWidth <=
+        globalThis.innerWidth,
     ),
   );
   await click("Закрыть");
