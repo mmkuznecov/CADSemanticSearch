@@ -394,7 +394,7 @@
         <mxCell id="1111" value="Отзыв  ·  /feedback" style="rounded=1;absoluteArcSize=1;arcSize=28;whiteSpace=wrap;html=0;fillColor=none;strokeColor=none;fontFamily=Helvetica;fontColor=#6745C2;fontSize=21;fontStyle=1;align=left;verticalAlign=middle;spacing=0;strokeWidth=1.5;" parent="1" vertex="1">
           <mxGeometry x="1221" y="1062" width="515" height="31" as="geometry" />
         </mxCell>
-        <mxCell id="1112" value="Оценки хранятся локально. Веса признаков&#10;обновляются отдельной командой." style="rounded=1;absoluteArcSize=1;arcSize=28;whiteSpace=wrap;html=0;fillColor=none;strokeColor=none;fontFamily=Helvetica;fontColor=#516782;fontSize=19;fontStyle=0;align=left;verticalAlign=middle;spacing=0;strokeWidth=1.5;" parent="1" vertex="1">
+        <mxCell id="1112" value="Оценки хранятся локально. По ним можно&#10;подобрать веса признаков для поиска." style="rounded=1;absoluteArcSize=1;arcSize=28;whiteSpace=wrap;html=0;fillColor=none;strokeColor=none;fontFamily=Helvetica;fontColor=#516782;fontSize=19;fontStyle=0;align=left;verticalAlign=middle;spacing=0;strokeWidth=1.5;" parent="1" vertex="1">
           <mxGeometry x="1221" y="1096" width="515" height="53" as="geometry" />
         </mxCell>
       </root>
