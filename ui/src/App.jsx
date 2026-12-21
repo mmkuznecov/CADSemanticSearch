@@ -31,6 +31,7 @@ import FeatureControls from "./components/FeatureControls";
 import FeatureMapView from "./components/FeatureMapView";
 import Review from "./components/Review";
 import { SearchCsv } from "./components/Csv";
+import WeightEditor from "./components/WeightEditor";
 import Architecture from "./components/Architecture";
 import Compare from "./components/Compare";
 import ResultCard, { Preview } from "./components/ResultCard";
@@ -41,6 +42,16 @@ const sample = {
   name: "Фланец с буртом",
   mesh_url: "/model/FL-101/mesh",
 };
+function searchParams(options, sourceId) {
+  const { weights, ...params } = options;
+  params.exclude_source = Boolean(sourceId && options.exclude_source);
+  params.same_genus = Boolean(
+    options.same_genus && !["partial", "dimensions"].includes(options.mode),
+  );
+  if (weights && options.mode === "shape" && options.embedder === "fused")
+    params.weights = JSON.stringify(weights);
+  return params;
+}
 function IconButton({ label, children, ...props }) {
   return (
     <button title={label} aria-label={label} className="icon" {...props}>
@@ -210,16 +221,17 @@ export default function App() {
         resetCam((v) => v + 1);
       }
       setQuery(next);
+      const params = searchParams(opts, next.id);
       const res = await request(
         "/search/upload",
         {
           file: next.file,
-          ...opts,
+          ...params,
           ...(next.id ? { source_id: next.id } : {}),
         },
         signal,
       );
-      if (!signal.aborted) setRun({ ...res, ...opts });
+      if (!signal.aborted) setRun({ ...res, ...params });
     } catch (e) {
       if (!signal.aborted) fail(e.message);
     } finally {
@@ -244,7 +256,7 @@ export default function App() {
         if (!ctrl.signal.aborted) fail(e.message);
       });
     const escape = (e) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !document.querySelector("dialog[open]")) {
         compare(null);
         expand(false);
         toggle(false);
@@ -273,6 +285,11 @@ export default function App() {
     if (f) start({ file: f, title: f.name });
   };
   const info = run?.query;
+  const current = searchParams(settings, query?.id);
+  const changed =
+    run &&
+    (run.weights !== current.weights ||
+      Object.keys(current).some((key) => current[key] !== run[key]));
   const warning = error || mesh.error || feat.error?.message;
   return (
     <div
@@ -503,6 +520,12 @@ export default function App() {
                         {info.watertight ? "Замкнутая" : "Открытая"}
                       </strong>
                     </div>
+                    {info.genus != null && (
+                      <div title="Включая центральное отверстие">
+                        <small>Сквозные проходы</small>
+                        <strong>{info.genus}</strong>
+                      </div>
+                    )}
                   </div>
                 )}
                 {info?.brep && (
@@ -594,12 +617,55 @@ export default function App() {
                           Уточнить первые 20 по поверхности
                         </label>
                       )}
+                      {query?.id && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={!!settings.exclude_source}
+                            onChange={(e) =>
+                              set({
+                                ...settings,
+                                exclude_source: e.target.checked,
+                              })
+                            }
+                          />{" "}
+                          Исключить исходную деталь
+                        </label>
+                      )}
+                      {!["partial", "dimensions"].includes(settings.mode) && (
+                        <label title="Род замкнутой поверхности. Центральное отверстие тоже учитывается.">
+                          <input
+                            type="checkbox"
+                            checked={!!settings.same_genus}
+                            onChange={(e) =>
+                              set({ ...settings, same_genus: e.target.checked })
+                            }
+                          />
+                          Столько же сквозных проходов
+                          {info?.genus != null && " (" + info.genus + ")"}
+                        </label>
+                      )}
+                      {settings.mode === "shape" &&
+                        settings.embedder === "fused" && (
+                          <WeightEditor
+                            value={settings.weights}
+                            onChange={(weights) =>
+                              set({ ...settings, weights })
+                            }
+                          />
+                        )}
                     </div>
                   )}
                   {settings.mode === "dimensions" && (
                     <p>Размеры загруженной сетки считаются заданными в мм.</p>
                   )}
                 </div>
+                {changed && (
+                  <p role="status" className="pending-settings">
+                    Показаны прежние результаты. Нажмите «Найти», чтобы
+                    применить изменения.
+                  </p>
+                )}
                 <div className="line resulthead">
                   <h2>Похожие детали {run && <em>{run.n_results}</em>}</h2>
                   {run && (
@@ -627,7 +693,9 @@ export default function App() {
                     </div>
                   ) : !run.results.length ? (
                     <div className="empty">
-                      Совпадений нет. Попробуйте поиск по форме.
+                      {run.same_genus
+                        ? "Совпадений нет. Попробуйте отключить фильтр по проходам."
+                        : "Совпадений нет. Попробуйте поиск по форме."}
                     </div>
                   ) : (
                     run.results.map((r, i) => (
@@ -649,7 +717,15 @@ export default function App() {
                       : run.mode === "dimensions"
                         ? "мм"
                         : labels[run.embedder]}
-                    <span>Оценка сходства</span>
+                    <span>
+                      {[
+                        run.exclude_source && "Без оригинала",
+                        run.same_genus && "По проходам",
+                        run.weights && "Свои веса",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "Оценка сходства"}
+                    </span>
                   </div>
                 )}
               </section>

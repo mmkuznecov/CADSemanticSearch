@@ -399,7 +399,7 @@ input[type="search"],
   gap: 0;
 }
 .facts div {
-  padding-left: 3.7%;
+  padding-left: 2.4%;
   flex: auto;
 }
 .facts div + div {
@@ -411,7 +411,7 @@ input[type="search"],
   margin-top: 5px;
   letter-spacing: -0.4px;
 }
-.facts div:last-child strong {
+.facts div:nth-child(4) strong {
   font: 700 14px "Manrope Variable";
 }
 .brep {
@@ -801,7 +801,7 @@ em {
     display: none;
   }
   .facts strong,
-  .facts div:last-child strong {
+  .facts div:nth-child(4) strong {
     font-size: 12px;
   }
   .result {
@@ -1065,5 +1065,104 @@ em {
   .resulthead .subtle {
     font-size: 0;
     gap: 0;
+  }
+}
+
+.weights-button {
+  font-size: 13px;
+  color: var(--blue);
+  height: 36px;
+}
+.weight-editor {
+  color: var(--ink);
+  border: 0;
+  border-radius: 20px;
+  padding: 23px 26px;
+  width: min(94vw, 560px);
+  box-shadow: 0 28px 90px #12233b38;
+}
+.weight-editor::backdrop {
+  background: #0a193766;
+}
+.weight-editor .line {
+  padding: 0;
+}
+.weight-editor .line:last-child {
+  margin-top: 18px;
+}
+.weight-editor p {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 9px;
+}
+.weight-editor section {
+  padding: 16px;
+  background: #f1f6ff;
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+.weight-controls {
+  display: grid;
+  gap: 16px;
+  padding: 22px 0;
+}
+.weight-controls label {
+  display: grid;
+  grid-template-columns: 42% 1fr 55px;
+  font-weight: 700;
+}
+.weight-controls b {
+  text-align: right;
+  font-family: var(--mono);
+  color: var(--blue);
+}
+.weight-controls input {
+  width: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+.ratings-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.ratings-counts b {
+  color: var(--blue);
+  margin-left: 4px;
+}
+.resultfoot span {
+  text-align: right;
+}
+@media (max-width: 630px) {
+  .weight-editor {
+    padding: 16px;
+  }
+  .weight-controls label {
+    grid-template-columns: 1fr 60px;
+  }
+  .weight-controls input {
+    grid-row: 2;
+    grid-column: span 2;
+  }
+  .weight-controls {
+    gap: 10px;
+  }
+  .weight-editor section {
+    padding: 12px;
+  }
+}
+.pending-settings {
+  margin: 0 20px 12px;
+  padding: 9px 12px;
+  color: #764415;
+  background: #fff5df;
+  border-radius: 9px;
+  font-size: 13px;
+}
+@media (max-width: 630px) {
+  .facts div:last-child:nth-child(5) {
+    grid-column: 1/-1;
   }
 }

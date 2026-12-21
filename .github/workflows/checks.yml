@@ -1,0 +1,48 @@
+name: CADFind checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Verify Python pipeline
+        run: |
+          uv sync --locked --python 3.12 --extra cad
+          .venv/bin/ruff check
+          .venv/bin/pytest -q
+      - name: Build browser app
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Test local demo
+        run: |
+          .venv/bin/python -m scripts.demo > "$RUNNER_TEMP/cadfind.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..120}; do
+            if curl -fs http://127.0.0.1:8017/health; then
+              npm --prefix ui run test:demo
+              exit $?
+            fi
+            kill -0 "$server" 2>/dev/null || break
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/cadfind.log"
+          exit 1

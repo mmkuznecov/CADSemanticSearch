@@ -81,6 +81,9 @@ export default function Compare({
             rank,
             score: item.score,
             components: item.components,
+            weights: run.weights_used,
+            same_genus: run.same_genus,
+            exclude_source: run.exclude_source,
             mode: run.mode,
             embedder: run.embedder_used,
             rms_final: stats?.rms_final,
@@ -241,7 +244,24 @@ export default function Compare({
             </h3>
             {Object.entries(item.components).map(([name, v]) => (
               <div className="measure" key={name}>
-                {labels[name]}
+                <span>
+                  {labels[name]}
+                  {run.weights_used?.[name] != null &&
+                    Object.keys(item.components).length > 1 && (
+                      <small>
+                        {" "}
+                        ·{" "}
+                        {(
+                          (100 * run.weights_used[name]) /
+                          Object.values(run.weights_used).reduce(
+                            (a, b) => a + b,
+                            0,
+                          )
+                        ).toFixed(1)}
+                        %
+                      </small>
+                    )}
+                </span>
                 <b>{v.toFixed(3)}</b>
               </div>
             ))}

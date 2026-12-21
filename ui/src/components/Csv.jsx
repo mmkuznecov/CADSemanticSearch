@@ -50,7 +50,10 @@ export function SearchCsv({ run }) {
           "Хаусдорф",
           "Одностороннее расстояние",
           "Габариты, мм",
+          "Без исходной детали",
+          "Фильтр по числу проходов",
           ...names.map((n) => labels[n] || n),
+          ...names.map((n) => "Вес · " + (labels[n] || n)),
         ],
         ...run.results.map((r, i) => [
           i + 1,
@@ -65,7 +68,10 @@ export function SearchCsv({ run }) {
           r.geometry?.hausdorff,
           r.geometry?.directed,
           r.dimensions_mm?.join(" × "),
+          run.exclude_source ? "Да" : "Нет",
+          run.same_genus ? run.query.genus : "",
           ...names.map((n) => r.components[n]),
+          ...names.map((n) => run.weights_used[n]),
         ]),
       ]}
     />
