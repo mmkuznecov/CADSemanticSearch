@@ -6,11 +6,20 @@ import { chromium } from "playwright";
 const base = process.env.CAD_DEMO_URL || "http://127.0.0.1:8017/";
 const channel = process.env.CAD_BROWSER || undefined;
 
+async function launchBrowser() {
+  const args = ["--enable-unsafe-swiftshader"];
+  try {
+    return await chromium.launch({ channel, args });
+  } catch (error) {
+    // A developer may have Chrome installed without Playwright's bundled browser.
+    if (channel || !error.message.includes("Executable doesn't exist"))
+      throw error;
+    return chromium.launch({ channel: "chrome", args });
+  }
+}
+
 test("CADFind demo search, ranking controls and diagram", async (t) => {
-  const browser = await chromium.launch({
-    channel,
-    args: ["--enable-unsafe-swiftshader"],
-  });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage({
     viewport: { width: 1440, height: 920 },
@@ -44,7 +53,9 @@ test("CADFind demo search, ranking controls and diagram", async (t) => {
   const slider = dialog.getByRole("slider", { name: "Геометрия" });
   await slider.press("End");
   await click("Применить");
+  await page.locator(".pending-settings").waitFor();
   const filtered = await runSearch(() => click("Найти"));
+  assert.equal(await page.locator(".pending-settings").count(), 0);
   assert.equal(filtered.weights_used.global_geom, 20);
   assert.deepEqual(filtered.results.map((r) => r.model_id).sort(), [
     "FL-102",
