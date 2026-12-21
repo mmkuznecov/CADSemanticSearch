@@ -11,7 +11,6 @@ import {
   Grid3x3,
   Layers,
   Mouse,
-  Network,
   RotateCcw,
   Search,
   Settings2,
@@ -32,7 +31,6 @@ import FeatureMapView from "./components/FeatureMapView";
 import Review from "./components/Review";
 import { SearchCsv } from "./components/Csv";
 import WeightEditor from "./components/WeightEditor";
-import Architecture from "./components/Architecture";
 import Compare from "./components/Compare";
 import ResultCard, { Preview } from "./components/ResultCard";
 
@@ -160,11 +158,8 @@ function Catalog({ choose }) {
   );
 }
 
-function pageFromHash() {
-  return window.location.hash === "#architecture" ? "scheme" : "search";
-}
 export default function App() {
-  const [page, go] = useState(pageFromHash),
+  const [page, go] = useState("search"),
     [health, ready] = useState(),
     [count, total] = useState(0);
   const [query, setQuery] = useState(),
@@ -190,11 +185,6 @@ export default function App() {
     resolution,
   });
   function navigate(id) {
-    if (id === "scheme" || window.location.hash === "#architecture") {
-      const url = new URL(window.location.href);
-      url.hash = id === "scheme" ? "architecture" : "";
-      window.history.replaceState(null, "", url);
-    }
     go(id);
     compare(null);
     expand(false);
@@ -262,13 +252,10 @@ export default function App() {
         toggle(false);
       }
     };
-    const syncPage = () => navigate(pageFromHash());
-    window.addEventListener("hashchange", syncPage);
     window.addEventListener("keydown", escape);
     return () => {
       ctrl.abort();
       pending.current?.abort();
-      window.removeEventListener("hashchange", syncPage);
       window.removeEventListener("keydown", escape);
     };
   }, []);
@@ -316,7 +303,6 @@ export default function App() {
             {[
               ["search", "Поиск", Search],
               ["catalog", "Каталог", Layers],
-              ["scheme", "Архитектура", Network],
             ].map(([id, title, I]) => (
               <button
                 key={id}
@@ -357,14 +343,6 @@ export default function App() {
       <main className="wrap">
         {page === "catalog" ? (
           <Catalog choose={choose} />
-        ) : page === "scheme" ? (
-          <Architecture
-            onExample={
-              health?.demo
-                ? (options) => choose(sample, { ...defaults, ...options })
-                : null
-            }
-          />
         ) : item ? (
           <Compare
             {...{

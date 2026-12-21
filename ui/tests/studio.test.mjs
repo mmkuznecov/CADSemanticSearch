@@ -18,7 +18,7 @@ async function launchBrowser() {
   }
 }
 
-test("CADFind demo search, ranking controls and diagram", async (t) => {
+test("CADFind demo search, ranking controls and search modes", async (t) => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage({
@@ -72,27 +72,15 @@ test("CADFind demo search, ranking controls and diagram", async (t) => {
   await page.locator(".measure").filter({ hasText: "Chamfer" }).waitFor();
   await click("К выдаче");
 
-  await click("Архитектура");
-  await click("Габариты");
-  await page.waitForFunction(() => {
-    const svg = document.querySelector(".diagram object")?.contentDocument;
-    return (
-      svg?.querySelector('[data-cell-id="faiss"]')?.style.opacity === "0.2"
-    );
-  });
-  const bySize = await runSearch(() =>
-    page.locator(".routes .primary").click(),
-  );
+  await runSearch(() => click("Пример"));
+  await page.getByLabel("Режим поиска").selectOption("dimensions");
+  const bySize = await runSearch(() => click("Найти"));
   assert.equal(bySize.results.length, 6);
   assert.deepEqual(bySize.weights_used, {});
   assert.ok(bySize.results.every((r) => r.dimensions_mm && !r.geometry));
 
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto(new URL("#architecture", base).href);
-  await click("Форма с ICP");
-  const standard = await runSearch(() =>
-    page.locator(".routes .primary").click(),
-  );
+  const standard = await runSearch(() => click("Пример"));
   assert.equal(standard.weights_used.global_geom, 1);
   assert.equal(standard.results[0].model_id, "FL-101");
   await click("Параметры поиска");
