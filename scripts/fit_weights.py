@@ -9,10 +9,19 @@ from scipy.optimize import minimize
 
 from api.search import DEFAULT_WEIGHTS
 
+MIN_RATINGS = 3
 
-def fit(entries):
+
+def read_entries(folder):
+    for path in sorted(folder.glob("*.json")):
+        try:
+            yield json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+
+
+def training_rows(entries):
     names = list(DEFAULT_WEIGHTS)
-    X, y = [], []
     for item in entries:
         if not isinstance(item, dict) or item.get("rating") not in (0, 1, 2):
             continue
@@ -24,11 +33,19 @@ def fit(entries):
             continue
         row = [components[n] for n in names]
         if all(isinstance(v, (int, float)) and -1 <= v <= 1 for v in row):
-            X.append(row)
-            y.append(int(item["rating"] > 0))
-    if min(y.count(1), y.count(0)) < 3:
+            yield row, int(item["rating"] > 0)
+
+
+def fit(entries):
+    return fit_rows(list(training_rows(entries)))
+
+
+def fit_rows(rows):
+    names = list(DEFAULT_WEIGHTS)
+    y = [label for _, label in rows]
+    if min(y.count(1), y.count(0)) < MIN_RATINGS:
         raise ValueError("Need at least 3 positive and 3 negative fused shape ratings")
-    X = np.asarray(X)
+    X = np.asarray([row for row, _ in rows])
     y = np.asarray(y)
     prior = np.array(list(DEFAULT_WEIGHTS.values()), dtype=float)
 
@@ -47,7 +64,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("data/demo"))
     args = parser.parse_args()
-    weights = fit(json.loads(p.read_text()) for p in (args.root / "feedback").glob("*.json"))
+    weights = fit(read_entries(args.root / "feedback"))
     out = args.root / "index" / "weights.json"
     out.write_text(json.dumps(weights, indent=2))
     print("Saved", out, "Restart the API to activate.")

@@ -110,3 +110,18 @@ def load_mesh_from_buffer(
         log.debug(f"trimesh.load (buffer) failed: {e}")
         return None
     return _flatten_and_check(mesh)
+
+
+def surface_genus(mesh: trimesh.Trimesh) -> int | None:
+    """Genus of a single closed oriented surface, including any central bore."""
+    if not mesh.is_watertight or not mesh.is_winding_consistent:
+        return None
+    chi = int(mesh.euler_number)
+    if chi > 2 or chi % 2:
+        return None
+    labels = trimesh.graph.connected_component_labels(
+        mesh.face_adjacency, node_count=len(mesh.faces)
+    )
+    if len(labels) == 0 or np.any(labels != labels[0]):
+        return None
+    return (2 - chi) // 2

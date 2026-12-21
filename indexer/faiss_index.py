@@ -205,6 +205,8 @@ class CADIndex:
         queries: dict[str, np.ndarray],
         weights: dict[str, float] | None = None,
         k: int = 20,
+        *,
+        exclude_id: str | None = None,
     ) -> list[SearchResult]:
         """
         Multi-index fusion search.
@@ -233,6 +235,7 @@ class CADIndex:
             candidates.update(self._id_maps[name][i] for i in rows[0] if i >= 0)
 
         # Only compare models for which the same channels are available.
+        candidates.discard(exclude_id)
         ids = sorted(mid for mid in candidates if all(mid in self._rows[n] for n in active))
         if not ids:
             return []

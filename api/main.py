@@ -50,15 +50,16 @@ from pydantic import BaseModel, Field
 # Importing the embedders package auto-registers everything.
 import embedders  # noqa: F401
 from common import db as catalog_db
-from common.mesh_io import load_mesh, load_mesh_from_bytes
+from common.mesh_io import load_mesh, load_mesh_from_bytes, surface_genus
 from common.normalize import for_display, unit_sphere
 from embedders.base import EmbedderRegistry
 from embedders.physics import compute_voxel_features_viz
 from embedders.registration import align_meshes, load_points_by_id
 from indexer import CADIndex
 from scripts.duplicates import candidate_pairs
+from scripts.fit_weights import MIN_RATINGS, fit_rows, read_entries, training_rows
 
-from .search import DEFAULT_WEIGHTS, mirror, search, target_cloud
+from .search import DEFAULT_WEIGHTS, channel_weights, mirror, search, target_cloud, target_genus
 
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -117,6 +118,7 @@ def startup():
 
     _vectors.clear()
     target_cloud.cache_clear()
+    target_genus.cache_clear()
     _embedders.clear()
     _weights.clear()
     _weights.update(DEFAULT_WEIGHTS)
@@ -170,6 +172,7 @@ class SearchResponse(BaseModel):
     query_model_id: Optional[str]
     results: list[SearchHit]
     embedder_used: str
+    weights_used: dict[str, float]
     n_results: int
     timings_ms: dict
     query: dict
@@ -330,6 +333,45 @@ def query_vectors(data, filename, mesh, names, mode):
     return {n: vectors[n] for n in names if n in vectors}
 
 
+def request_weights(raw, mode, embedder):
+    if raw is None:
+        return _weights
+    if mode != "shape" or embedder != "fused":
+        raise HTTPException(422, "Свои веса доступны для поиска по форме со всеми признаками")
+    try:
+        values = _json.loads(raw)
+        if not isinstance(values, dict) or not values or not values.keys() <= _embedders.keys():
+            raise ValueError
+        if any(type(w) not in (int, float) or not 0 < w <= 20 for w in values.values()):
+            raise ValueError
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(422, "Укажите доступные признаки и положительные веса до 20") from exc
+    return {**_weights, **values}
+
+
+@app.get("/feedback/weights")
+def suggest_weights():
+    """Read all eligible local ratings. Never change the serving profile."""
+    rows = list(training_rows(read_entries(FEEDBACK_DIR)))
+    positives = sum(label for _, label in rows)
+    negatives = len(rows) - positives
+    available = DEFAULT_WEIGHTS.keys() <= _embedders.keys()
+    suggested = None
+    if available and min(positives, negatives) >= MIN_RATINGS:
+        try:
+            suggested = fit_rows(rows)
+        except ValueError as exc:
+            raise HTTPException(422, "Не удалось подобрать веса по этим оценкам") from exc
+    return {
+        "current": channel_weights("shape", _embedders, _weights),
+        "suggested": suggested,
+        "positive": positives,
+        "negative": negatives,
+        "minimum": MIN_RATINGS,
+        "available": available,
+    }
+
+
 @app.post("/search/upload", response_model=SearchResponse)
 def search_upload(
     file: UploadFile = File(...),
@@ -338,10 +380,24 @@ def search_upload(
     mode: Literal["shape", "exact", "dimensions", "features", "partial", "mirror"] = Form("shape"),
     refine: bool = Form(False),
     source_id: str | None = Form(None),
+    exclude_source: bool = Form(False),
+    same_genus: bool = Form(False),
+    weights: str | None = Form(None),
 ):
     start = perf_counter()
+    if exclude_source and not source_id:
+        raise HTTPException(422, "Для исключения исходной детали укажите source_id")
+    if same_genus and mode in {"dimensions", "partial"}:
+        raise HTTPException(422, "Фильтр по проходам недоступен для этого режима")
+    active_weights = request_weights(weights, mode, embedder)
     data = read_upload(file)
     mesh = parse(data, file.filename)
+    genus = surface_genus(mesh)
+    if same_genus and genus is None:
+        raise HTTPException(
+            422,
+            "Для подсчёта проходов нужна одна замкнутая согласованно ориентированная поверхность",
+        )
     brep = mesh.metadata.get("brep")
     unit = "mm" if brep else None
     if source_id:
@@ -362,9 +418,21 @@ def search_upload(
     queries = {} if mode == "dimensions" else query_vectors(data, file.filename, mesh, names, mode)
     if not queries and mode != "dimensions":
         raise HTTPException(503, "Индекс недоступен. Запустите scripts.build_index")
+    if weights is not None and set(queries) != set(names):
+        raise HTTPException(503, "Не удалось вычислить все признаки для выбранных весов")
     embedded = perf_counter()
     results, timings = search(
-        _index, queries, mesh, k, mode, refine, PROCESSED_DIR, POINTCLOUDS_DIR, _weights
+        _index,
+        queries,
+        mesh,
+        k,
+        mode,
+        refine,
+        PROCESSED_DIR,
+        POINTCLOUDS_DIR,
+        active_weights,
+        exclude_id=source_id if exclude_source else None,
+        genus=genus if same_genus else None,
     )
     hits = [
         SearchHit(
@@ -390,11 +458,13 @@ def search_upload(
         results=hits,
         n_results=len(hits),
         embedder_used=used if queries else "dimensions",
+        weights_used=channel_weights(mode, queries, active_weights),
         timings_ms=timings,
         query={
             "vertices": len(mesh.vertices),
             "faces": len(mesh.faces),
             "watertight": bool(mesh.is_watertight),
+            "genus": genus,
             "extents": mesh.extents.tolist(),
             "brep": brep,
             "unit": unit,

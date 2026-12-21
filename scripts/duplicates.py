@@ -32,8 +32,8 @@ def candidate_pairs(idx, rows, processed, cache, threshold=0.055, neighbours=10)
             for name, index in idx._indices.items()
             if mid in idx._rows[name] and name in DEFAULT_WEIGHTS
         }
-        hits = idx.search_fused(query, DEFAULT_WEIGHTS, neighbours + 1)
-        for hit in [h for h in hits if h.model_id != mid][:neighbours]:
+        hits = idx.search_fused(query, DEFAULT_WEIGHTS, neighbours, exclude_id=mid)
+        for hit in hits:
             pair = tuple(sorted((mid, hit.model_id)))
             if pair in checked:
                 continue

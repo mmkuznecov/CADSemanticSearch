@@ -9,7 +9,7 @@ import numpy as np
 from fastapi import HTTPException
 
 from common.db import catalogue
-from common.mesh_io import load_mesh
+from common.mesh_io import load_mesh, surface_genus
 from common.normalize import for_display
 from common.surface import sample_fps
 from embedders.registration import align_meshes, load_points_by_id
@@ -41,13 +41,17 @@ def mirror(mesh):
     return mesh.copy().apply_transform(np.diag([-1.0, 1.0, 1.0, 1.0]))
 
 
-def by_size(index, mesh, k):
+def by_size(index, mesh, k, exclude_id=None):
     with catalogue(index.db_path) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dimensions'").fetchone():
             raise HTTPException(409, "Нет данных о размерах в миллиметрах")
         rows = db.execute("SELECT model_id, extents FROM dimensions WHERE unit='mm'").fetchall()
     if not rows:
         raise HTTPException(409, "Нет моделей с известными размерами в мм")
+    if exclude_id is not None:
+        rows = [row for row in rows if row[0] != exclude_id]
+        if not rows:
+            return []
     query = np.sort(mesh.extents)[::-1]
     extents = np.array([json.loads(r[1]) for r in rows])
     diff = np.linalg.norm(extents - query, axis=1) / max(np.linalg.norm(query), 1e-8)
@@ -101,16 +105,48 @@ def rerank(hits: list[SearchResult], query, processed, cache, mode):
     return verified + hits[SHORTLIST:]
 
 
-def search(index, queries, mesh, k, mode, refine, processed, cache, weights):
-    t = perf_counter()
-    if mode == "dimensions":
-        return by_size(index, mesh, k), {"size": round(1000 * (perf_counter() - t), 1)}
+def channel_weights(mode, names, weights):
     if mode == "features":
         weights = {"yarotsky": 4, "sph_harmonics": 3, "shape_dist": 0.5, "minkowski": 2}
+    return {name: weights.get(name, 1.0) for name in names}
+
+
+@lru_cache(maxsize=8192)
+def target_genus(path):
+    mesh = load_mesh(path)
+    return surface_genus(mesh) if mesh is not None else None
+
+
+def search(
+    index, queries, mesh, k, mode, refine, processed, cache, weights, exclude_id=None, genus=None
+):
+    t = perf_counter()
+    if mode == "dimensions":
+        return by_size(index, mesh, k, exclude_id), {"size": round(1000 * (perf_counter() - t), 1)}
     verify = mode in {"partial", "exact", "mirror"} or refine
-    hits = index.search_fused(queries, weights, max(k, SHORTLIST) if verify else k)
+    count = max(k, SHORTLIST) if verify else k
+    hits = index.search_fused(
+        queries,
+        channel_weights(mode, queries, weights),
+        300 if genus is not None else count,
+        exclude_id=exclude_id,
+    )
+    retrieved = perf_counter()
+    if genus is not None:
+        # Filter before the ICP shortlist, so mismatches cannot crowd out good candidates.
+        selected = []
+        for hit in hits:
+            if target_genus(processed / hit.mesh_path) == genus:
+                selected.append(hit)
+                if len(selected) == count:
+                    break
+        hits = selected
     mid = perf_counter()
     if verify and hits:
         hits = rerank(hits, mesh, processed, cache, mode)
     end = perf_counter()
-    return hits[:k], {"faiss": round(1000 * (mid - t), 1), "geometry": round(1000 * (end - mid), 1)}
+    return hits[:k], {
+        "faiss": round(1000 * (retrieved - t), 1),
+        "topology": round(1000 * (mid - retrieved), 1),
+        "geometry": round(1000 * (end - mid), 1),
+    }
