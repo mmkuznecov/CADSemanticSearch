@@ -8,7 +8,7 @@
 
 ## Локальное демо
 
-На macOS или Linux понадобятся uv, Node.js 20+ и npm. Запустите из корня репозитория.
+На macOS или Linux понадобятся uv, Node.js (рекомендуется 22.13 или новее в ветке 22) и npm. Запустите из корня репозитория.
 
 ```bash
 ./demo.sh
@@ -116,8 +116,31 @@ uv run --no-sync python -m scripts.fit_weights --root data/parts
 ## Проверка качества
 
 ```bash
-uv run --no-sync pytest -q
+uv sync --locked --python 3.12 --extra cad
+uv run --no-sync black --check .
 uv run --no-sync ruff check
+uv run --no-sync ty check
+uv run --no-sync vulture
+uv run --no-sync pytest -q
+npm --prefix ui ci
+npm --prefix ui run lint
+npm --prefix ui run format:check
+npm --prefix ui run build
+```
+
+Black и Prettier проверяют форматирование. Ruff и ESLint находят ошибки и неиспользуемые импорты. Vulture ищет неиспользуемый Python-код с уверенностью от 80%, Knip проверяет файлы, экспорты и зависимости интерфейса.
+
+Статический анализатор ty допускает отсутствие опциональных пакетов для нейросети и графиков. Нативные привязки OCP проверяются тестами импорта STEP и IGES. Во время работы beartype проверяет типы аргументов и результатов при нормализации сеток и выборке точек на поверхности.
+
+Для отдельного поиска повторяющихся блоков от 7 строк и 75 токенов запустите из корня репозитория
+
+```bash
+npx --yes jscpd@4.3.0 api common dataset embedders evaluation indexer scripts tests ui/src ui/tests --min-lines 7 --min-tokens 75 --reporters console
+```
+
+### Проверка качества поиска
+
+```bash
 uv run --no-sync python -m evaluation.benchmark --out evaluation/results.json
 uv run --no-sync python -m evaluation.analogues --out evaluation/analogues.json
 ```

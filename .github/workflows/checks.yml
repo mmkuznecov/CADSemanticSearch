@@ -23,12 +23,17 @@ jobs:
       - name: Verify Python pipeline
         run: |
           uv sync --locked --python 3.12 --extra cad
+          .venv/bin/black --check .
           .venv/bin/ruff check
+          .venv/bin/ty check
+          .venv/bin/vulture
           .venv/bin/pytest -q
       - name: Build browser app
         working-directory: ui
         run: |
           npm ci
+          npm run lint
+          npm run format:check
           npm run build
           npx playwright install --with-deps chromium
       - name: Test local demo
