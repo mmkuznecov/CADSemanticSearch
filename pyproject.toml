@@ -12,6 +12,7 @@ license = "MIT"
 
 dependencies = [
   # ── core
+  "beartype>=0.20",
   "numpy>=1.24",
   "scipy>=1.10",
   "manifold3d>=3.0",
@@ -38,7 +39,7 @@ dependencies = [
   # ── alignment (FPS)
   "fpsample>=0.3",
   "huggingface_hub>=0.24",
-  "webdataset>=0.2"
+  "webdataset>=0.2",
 ]
 
 [project.optional-dependencies]
@@ -74,6 +75,10 @@ dev = [
   "pytest>=7.4",
   "httpx>=0.27",
   "ruff>=0.4",
+  "black>=26.10.1",
+  "ty>=1.5.0",
+  "vulture>=2.16",
+  "scipy-stubs>=1.15.3.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -81,11 +86,26 @@ dev = [
 # or ui/ into the wheel.
 packages = ["common", "api", "dataset", "embedders", "indexer", "scripts", "evaluation"]
 
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+extend-exclude = '/(data|vendor|ui)/'
+
+[tool.ty.analysis]
+# Optional neural and plotting packages are absent in the default dev environment.
+allowed-unresolved-imports = ["torch", "hy3dgen.**", "umap", "matplotlib.**"]
+# OCP exports generated native bindings. Exercise STEP/IGES in the CAD tests.
+replace-imports-with-any = ["OCP.**"]
+
+[tool.vulture]
+paths = ["api", "common", "dataset", "embedders", "evaluation", "indexer", "scripts", "tests"]
+min_confidence = 80
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"
 extend-exclude = ["data", "ui", "vendor"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W"]
+select = ["E", "F", "I", "W", "B", "UP", "C4", "PIE", "SIM", "RUF012", "RUF059", "RUF100"]
 ignore = ["E501"]  # we wrap long lines manually for plotting code

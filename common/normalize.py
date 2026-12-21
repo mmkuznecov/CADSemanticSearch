@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import numpy as np
 import trimesh
+from beartype import beartype
 
 
+@beartype
 def unit_sphere(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     """Centroid-centered, max-vertex-norm scaled to 1."""
     m = mesh.copy()
@@ -37,14 +39,15 @@ def unit_sphere(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return m
 
 
-def unit_bbox(mesh: trimesh.Trimesh, margin: float = 0.9) -> trimesh.Trimesh:
+@beartype
+def unit_bbox(mesh: trimesh.Trimesh, margin: float | int = 0.9) -> trimesh.Trimesh:
     """Bbox-centered, longest edge → 2*margin (fits inside ±margin)."""
     m = mesh.copy()
     verts = m.vertices.astype(np.float64)
     vmin = verts.min(axis=0)
     vmax = verts.max(axis=0)
     center = (vmin + vmax) * 0.5
-    max_extent = float((vmax - vmin).max())
+    max_extent = float(np.max(vmax - vmin))
     if max_extent > 1e-12:
         m.vertices = (verts - center) * (2.0 * margin / max_extent)
     else:
@@ -52,7 +55,8 @@ def unit_bbox(mesh: trimesh.Trimesh, margin: float = 0.9) -> trimesh.Trimesh:
     return m
 
 
-def for_display(mesh: trimesh.Trimesh, target_max_dim: float = 1.8) -> trimesh.Trimesh:
+@beartype
+def for_display(mesh: trimesh.Trimesh, target_max_dim: float | int = 1.8) -> trimesh.Trimesh:
     """Match THREE.js's geo.center() + geo.scale(target_max_dim / maxDim).
 
     Uses BBOX CENTER, not vertex mean — important for asymmetric meshes
@@ -60,14 +64,4 @@ def for_display(mesh: trimesh.Trimesh, target_max_dim: float = 1.8) -> trimesh.T
     The React client uses geo.center() which is bbox-based, so the server
     must match.
     """
-    m = mesh.copy()
-    verts = m.vertices.astype(np.float64)
-    vmin = verts.min(axis=0)
-    vmax = verts.max(axis=0)
-    center = (vmin + vmax) * 0.5
-    verts = verts - center
-    max_dim = float((vmax - vmin).max())
-    if max_dim > 1e-12:
-        verts = verts * (target_max_dim / max_dim)
-    m.vertices = verts
-    return m
+    return unit_bbox(mesh, margin=target_max_dim / 2)

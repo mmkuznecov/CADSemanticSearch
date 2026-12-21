@@ -1,6 +1,7 @@
 import sqlite3
 import tarfile
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from common.mesh_io import load_mesh, load_mesh_from_bytes
 from common.normalize import unit_sphere
 from dataset.processor import SCHEMA
 from embedders import EmbedderRegistry
+from embedders.physics import MinkowskiFunctionalEmbedder
 from embedders.registration import align_meshes
 from indexer import CADIndex
 from scripts.collection import build
@@ -23,7 +25,10 @@ from scripts.pull_from_hf import _load_progress, unpack_shards
 @pytest.mark.parametrize("path", sorted(Path("test_samples").glob("*.ply")), ids=lambda p: p.stem)
 def test_mesh_connectivity_survives_stl(path):
     m = load_mesh(path)
-    copy = load_mesh_from_bytes(m.export(file_type="stl"), "copy.stl")
+    assert m is not None
+    data = m.export(file_type="stl")
+    assert isinstance(data, bytes)
+    copy = load_mesh_from_bytes(data, "copy.stl")
     assert len(m.vertices) == len(copy.vertices)
     assert m.euler_number == copy.euler_number
     assert m.is_watertight == copy.is_watertight
@@ -41,6 +46,7 @@ def test_channels():
         assert np.isfinite(vector).all() and np.linalg.norm(vector) > 0
         np.testing.assert_allclose(vector, e.embed(mesh), atol=1e-6)
     e = EmbedderRegistry.get("minkowski")
+    assert isinstance(e, MinkowskiFunctionalEmbedder)
     assert e._minkowski_from_grid(np.ones((1, 1, 1)))[1] == 1
 
 
@@ -84,7 +90,7 @@ def test_rms_uses_returned_transform(rot_only):
     )
     mat = np.array(info["matrix"]).reshape(4, 4)
     aligned = x @ mat[:3, :3].T + mat[:3, 3]
-    d = cKDTree(y).query(aligned)[0]
+    d = np.asarray(cKDTree(y).query(aligned)[0])
     assert np.sqrt(np.mean(d**2)) == pytest.approx(info["rms_final"], abs=1e-6)
     assert info["hausdorff"] >= d.max() - 1e-6
     assert len(info["distances"]) == 512
@@ -160,12 +166,16 @@ def test_api(tmp_path, monkeypatch):
         assert c.post("/features/voxelize", files={"file": stl}).json()["n_voxels"] > 0
         assert (
             c.post(
-                "/feedback", data={"metadata": '{"rating":1}'}, files={"query_file": stl}
+                "/feedback",
+                data={"metadata": '{"rating":1,"query":"box.stl"}'},
+                files={"query_file": stl},
             ).status_code
             == 200
         )
         assert c.get("/feedback").json()["count"] == 1
-        assert c.get("/feedback").json()["entries"][0]["rating"] == 1
+        entry = c.get("/feedback").json()["entries"][0]
+        assert entry["rating"] == 1
+        assert entry["query"]["n_faces"] == len(m.faces)
 
 
 @pytest.mark.parametrize("fmt", ["step", "iges"])
@@ -213,10 +223,10 @@ def test_duplicates_and_training(tmp_path, monkeypatch):
         assert client.get("/search/duplicates?limit=25").status_code == 422
         assert client.get("/search/duplicates?offset=2").json()["pairs"] == []
     examples = [
-        dict(
-            rating=r,
-            comparison={"mode": "shape", "components": dict.fromkeys(DEFAULT_WEIGHTS, float(r))},
-        )
+        {
+            "rating": r,
+            "comparison": {"mode": "shape", "components": dict.fromkeys(DEFAULT_WEIGHTS, float(r))},
+        }
         for r in [1, 0] * 3
     ]
     assert all(w > 0 for w in fit(examples).values())
@@ -252,7 +262,7 @@ def test_resume_range_ignored(monkeypatch, tmp_path):
 
     class Response:
         status_code = 200
-        headers = {"Content-Length": "4"}
+        headers: ClassVar = {"Content-Length": "4"}
 
         def __enter__(self):
             return self
@@ -263,7 +273,7 @@ def test_resume_range_ignored(monkeypatch, tmp_path):
         def iter_content(self, chunk_size):
             yield b"full"
 
-    monkeypatch.setattr(download_abc.requests, "get", lambda *a, **kw: Response())
+    monkeypatch.setattr(download_abc.requests, "get", lambda *_args, **_kwargs: Response())
     dest = tmp_path / "partial"
     dest.write_bytes(b"fu")
     download_abc.download_with_resume("mock", dest)

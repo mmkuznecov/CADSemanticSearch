@@ -69,11 +69,11 @@ def run(root, quick=False):
             verified = rerank(hits, m, root / "processed", root / "processed/pointclouds", "shape")
             t2 = perf_counter()
 
-            def record(name, ranking, ms):
+            def record(name, ranking, ms, target_id=path.stem):
                 ranks, times = results.setdefault(name, ([], []))
                 ranks.append(
                     next(
-                        (i for i, h in enumerate(ranking, 1) if h.model_id == path.stem),
+                        (i for i, h in enumerate(ranking, 1) if h.model_id == target_id),
                         float("inf"),
                     )
                 )

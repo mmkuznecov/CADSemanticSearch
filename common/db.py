@@ -8,10 +8,10 @@ helpers for the queries we actually run.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ class ModelRow:
 
 
 @contextmanager
-def catalogue(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+def catalogue(db_path: str | Path) -> Generator[sqlite3.Connection, None, None]:
     """Read-only connection context manager. Closes on exit."""
     conn = sqlite3.connect(str(db_path))
     try:
@@ -36,7 +36,7 @@ def catalogue(db_path: str | Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def get_model(db_path: str | Path, model_id: str) -> Optional[ModelRow]:
+def get_model(db_path: str | Path, model_id: str) -> ModelRow | None:
     """Full model row, or None if not found."""
     with catalogue(db_path) as conn:
         row = conn.execute(
@@ -58,7 +58,7 @@ def get_model(db_path: str | Path, model_id: str) -> Optional[ModelRow]:
     )
 
 
-def get_mesh_path(db_path: str | Path, model_id: str) -> Optional[str]:
+def get_mesh_path(db_path: str | Path, model_id: str) -> str | None:
     """Just the mesh_path column — cheaper when that's all you need."""
     with catalogue(db_path) as conn:
         row = conn.execute(
@@ -75,3 +75,19 @@ def list_indexable_models(db_path: str | Path) -> list[tuple[str, str]]:
             "SELECT model_id, mesh_path FROM models WHERE mesh_path != ''"
         ).fetchall()
     return [(r[0], r[1]) for r in rows]
+
+
+def discover_meshes(
+    db_path: Path,
+    processed_dir: Path,
+    limit: int | None = None,
+) -> list[tuple[str, Path]]:
+    """Return paths to meshes present both in the catalogue and on disk."""
+    out: list[tuple[str, Path]] = []
+    for mid, rel in list_indexable_models(db_path):
+        full = processed_dir / rel
+        if full.is_file():
+            out.append((mid, full))
+        if limit and len(out) >= limit:
+            break
+    return out

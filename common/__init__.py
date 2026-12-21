@@ -9,6 +9,6 @@ Import what you need:
     from common.parallel  import chunked, run_chunks, ensure_path
 """
 
-from . import db, mesh_io, normalize, parallel, surface  # noqa: F401
+from . import db, mesh_io, normalize, parallel, surface
 
 __all__ = ["db", "mesh_io", "normalize", "parallel", "surface"]

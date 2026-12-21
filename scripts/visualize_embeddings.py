@@ -24,16 +24,15 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import umap  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import umap
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import embedders  # noqa: F401  (registers everything)  # noqa: E402
-from common import db as catalog_db  # noqa: E402
-from common.mesh_io import load_mesh  # noqa: E402
-from embedders.base import EmbedderRegistry  # noqa: E402
+from common.db import discover_meshes
+from common.mesh_io import load_mesh
+from embedders import EmbedderRegistry
 
 log = logging.getLogger(__name__)
 
@@ -100,7 +99,7 @@ def project_umap(X: np.ndarray, n_neighbors: int = 15) -> np.ndarray:
 # ─────────────────────────────────────────────────────────────
 
 
-def plot_scatter(proj: np.ndarray, ids: list[str], title: str, out_path: Path) -> None:
+def plot_scatter(proj: np.ndarray, title: str, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(8, 8))
     ax.scatter(proj[:, 0], proj[:, 1], s=4, alpha=0.6, c="tab:blue", edgecolors="none")
@@ -116,27 +115,6 @@ def plot_scatter(proj: np.ndarray, ids: list[str], title: str, out_path: Path) -
 
 
 # ─────────────────────────────────────────────────────────────
-# Discovery
-# ─────────────────────────────────────────────────────────────
-
-
-def discover_meshes(
-    db_path: Path,
-    processed_dir: Path,
-    limit: int | None,
-) -> list[tuple[str, Path]]:
-    pairs_raw = catalog_db.list_indexable_models(db_path)
-    out: list[tuple[str, Path]] = []
-    for mid, rel in pairs_raw:
-        full = processed_dir / rel
-        if full.exists():
-            out.append((mid, full))
-        if limit and len(out) >= limit:
-            break
-    return out
-
-
-# ─────────────────────────────────────────────────────────────
 # CLI
 # ─────────────────────────────────────────────────────────────
 
@@ -148,9 +126,7 @@ def main():
         datefmt="%H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(
-        description="Visualize 2D projections of embeddings"
-    )
+    parser = argparse.ArgumentParser(description="Visualize 2D projections of embeddings")
     parser.add_argument("--db", default="data/catalogue.db")
     parser.add_argument("--processed", default="data/processed")
     parser.add_argument("--out", default="figs/")
@@ -161,9 +137,7 @@ def main():
         help="Embedders to visualize (default: all registered)",
     )
     parser.add_argument("--limit", type=int, default=500)
-    parser.add_argument(
-        "--skip-umap", action="store_true", help="Only plot PCA (skip UMAP step)"
-    )
+    parser.add_argument("--skip-umap", action="store_true", help="Only plot PCA (skip UMAP step)")
     args = parser.parse_args()
 
     if args.embedders is None:
@@ -180,7 +154,7 @@ def main():
     for emb_name in args.embedders:
         log.info(f"[{emb_name}] computing embeddings …")
         try:
-            ids, X = compute_embeddings(pairs, emb_name)
+            _, X = compute_embeddings(pairs, emb_name)
         except KeyError as e:
             log.warning(f"Skipping unknown embedder: {e}")
             continue
@@ -193,7 +167,7 @@ def main():
         # PCA
         try:
             proj = project_pca(X)
-            plot_scatter(proj, ids, f"{emb_name} — PCA", emb_out / "pca.png")
+            plot_scatter(proj, f"{emb_name} — PCA", emb_out / "pca.png")
         except Exception as e:
             log.warning(f"[{emb_name}] PCA failed: {e}")
 
@@ -201,7 +175,7 @@ def main():
         if not args.skip_umap and len(X) >= 4:
             try:
                 proj = project_umap(X)
-                plot_scatter(proj, ids, f"{emb_name} — UMAP", emb_out / "umap.png")
+                plot_scatter(proj, f"{emb_name} — UMAP", emb_out / "umap.png")
             except Exception as e:
                 log.warning(f"[{emb_name}] UMAP failed: {e}")
 

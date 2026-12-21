@@ -31,9 +31,9 @@ import sys
 import tarfile
 import time
 import zipfile
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterator
 
 import numpy as np
 from tqdm import tqdm
@@ -237,18 +237,18 @@ def _mesh_task(args: tuple) -> dict | None:
 
     rel_path = str(out_path.relative_to(processed_dir))
 
-    return dict(
-        model_id=model_id,
-        name=model_id,
-        n_vertices=n_vertices,
-        n_faces=n_faces,
-        surface_area=surface_area,
-        volume=volume,
-        bbox_diagonal=bbox_diagonal,
-        is_watertight=is_watertight,
-        feat_path="",
-        mesh_path=rel_path,
-    )
+    return {
+        "model_id": model_id,
+        "name": model_id,
+        "n_vertices": n_vertices,
+        "n_faces": n_faces,
+        "surface_area": surface_area,
+        "volume": volume,
+        "bbox_diagonal": bbox_diagonal,
+        "is_watertight": is_watertight,
+        "feat_path": "",
+        "mesh_path": rel_path,
+    }
 
 
 # ─────────────────────────────────────────────────────────────
@@ -406,7 +406,7 @@ class DatasetProcessor:
 
     # ── public API ────────────────────────────────────────────
 
-    def process_all(self, formats: list[str] = ("obj", "feat")):
+    def process_all(self, formats: Sequence[str] = ("obj", "feat")):
         t_start = time.perf_counter()
 
         for fmt in formats:

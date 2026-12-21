@@ -98,9 +98,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
             return
 
         try:
-            log.info(
-                f"Loading Hunyuan3D-2 VAE from {self._model_path}/{self._subfolder} …"
-            )
+            log.info(f"Loading Hunyuan3D-2 VAE from {self._model_path}/{self._subfolder} …")
 
             # Load only the VAE part of the pipeline (much lighter than the full DiT)
             pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
@@ -135,9 +133,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
         unit sphere.  Returns (1, 6, N) float32 tensor on self.device.
             channels: [x, y, z, nx, ny, nz]
         """
-        pts, normals = sample_points_with_normals(
-            mesh, self.n_points, normalize="sphere"
-        )
+        pts, normals = sample_points_with_normals(mesh, self.n_points, normalize="sphere")
         # shape: (1, 6, N)
         pc = np.concatenate([pts, normals], axis=1).T[np.newaxis]
         return self._torch.from_numpy(pc).float().to(self.device)
@@ -164,7 +160,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
         except Exception as e:
             log.warning(f"Hunyuan3D encode failed: {e}")
-            raise RuntimeError("Hunyuan3D embedding unavailable")
+            raise RuntimeError("Hunyuan3D embedding unavailable") from e
 
     def embed_batch(self, meshes: list[trimesh.Trimesh]) -> np.ndarray:
         """GPU-batched encode for build_index speed."""
@@ -172,9 +168,7 @@ class Hunyuan3DEmbedder(BaseEmbedder):
             raise RuntimeError("Hunyuan3D batch unavailable")
 
         try:
-            pcs = self._torch.cat(
-                [self._mesh_to_pointcloud(m) for m in meshes], dim=0
-            )  # (B, 6, N)
+            pcs = self._torch.cat([self._mesh_to_pointcloud(m) for m in meshes], dim=0)  # (B, 6, N)
 
             with self._torch.no_grad():
                 posterior = self._vae.encode(pcs)
@@ -186,4 +180,4 @@ class Hunyuan3DEmbedder(BaseEmbedder):
 
         except Exception as e:
             log.warning(f"Hunyuan3D batch encode failed: {e}")
-            raise RuntimeError("Hunyuan3D batch unavailable")
+            raise RuntimeError("Hunyuan3D batch unavailable") from e

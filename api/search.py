@@ -17,7 +17,7 @@ from indexer import SearchResult
 
 log = logging.getLogger(__name__)
 SHORTLIST = 20
-DEFAULT_WEIGHTS = {
+DEFAULT_WEIGHTS: dict[str, float] = {
     "shape_dist": 2,
     "global_geom": 1,
     "minkowski": 1,

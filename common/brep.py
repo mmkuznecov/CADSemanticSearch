@@ -58,7 +58,10 @@ def tessellate(path):
     area = props.Mass()
     BRepGProp.VolumeProperties_s(shape, props, True)
     m = trimesh.Trimesh(vertices, faces, process=False)
-    m.metadata["brep"] = dict(
-        surfaces=dict(counts), radii_mm=radii, area_mm2=area, volume_mm3=abs(props.Mass())
-    )
+    m.metadata["brep"] = {
+        "surfaces": dict(counts),
+        "radii_mm": radii,
+        "area_mm2": area,
+        "volume_mm3": abs(props.Mass()),
+    }
     return m

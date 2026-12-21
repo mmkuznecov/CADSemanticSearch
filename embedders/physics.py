@@ -27,6 +27,7 @@ becomes a no-op and the kernels run as plain Python.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import trimesh
@@ -63,7 +64,7 @@ class MinkowskiFunctionalEmbedder(BaseEmbedder):
 
     name = "minkowski"
 
-    def __init__(self, resolutions: list[int] = (4, 8, 16, 32)):
+    def __init__(self, resolutions: Sequence[int] = (4, 8, 16, 32)):
         self.resolutions = list(resolutions)
         self.dim = len(resolutions) * 7
 
@@ -177,7 +178,7 @@ class SphericalHarmonicsEmbedder(BaseEmbedder):
         try:
             from scipy.special import sph_harm_y
         except ImportError:  # scipy < 1.15
-            from scipy.special import sph_harm
+            from scipy.special import sph_harm  # ty: ignore[missing-module-member]  # SciPy < 1.15
 
             def sph_harm_y(degree, order, polar, azimuth):
                 return sph_harm(order, degree, azimuth, polar)
@@ -727,7 +728,7 @@ def compute_voxel_features_viz(mesh: trimesh.Trimesh, res: int = 16) -> dict:
     verts_raw = mesh.vertices.astype(np.float64)
     vmin = verts_raw.min(axis=0)
     vmax = verts_raw.max(axis=0)
-    bbox_scale = float((vmax - vmin).max())
+    bbox_scale = float(np.max(vmax - vmin))
     mesh_norm = unit_bbox(mesh, margin=0.9)
     grid, occupied = compute_voxel_feature_grid(mesh_norm, res)
     occ = np.argwhere(occupied)

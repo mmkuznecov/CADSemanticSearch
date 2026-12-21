@@ -20,12 +20,10 @@ from pathlib import Path
 
 import numpy as np
 
-# `import embedders` registers everything (physics + hunyuan3d).
-import embedders  # noqa: F401
-from common import db as catalog_db
+from common.db import discover_meshes
 from common.normalize import unit_sphere
 from common.parallel import chunked, ensure_path, run_chunks
-from embedders.base import EmbedderRegistry
+from embedders import EmbedderRegistry
 from indexer import CADIndex
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -48,9 +46,8 @@ def _embed_chunk(chunk, embedder_name, project_root: str):
     """
     ensure_path(project_root)
 
-    import embedders as _embedders  # noqa: F401  (registers in worker)
     from common.mesh_io import load_mesh as _load_mesh
-    from embedders.base import EmbedderRegistry as _Reg
+    from embedders import EmbedderRegistry as _Reg
 
     try:
         emb = _Reg.get(embedder_name) if isinstance(embedder_name, str) else embedder_name
@@ -141,27 +138,6 @@ def build_one_embedder(
 
     _flush()
     return ok, fail
-
-
-# ─────────────────────────────────────────────────────────────
-# Discover meshes from catalogue
-# ─────────────────────────────────────────────────────────────
-
-
-def discover_meshes(
-    db_path: Path,
-    processed_dir: Path,
-    limit: int | None = None,
-) -> list[tuple[str, Path]]:
-    pairs_raw = catalog_db.list_indexable_models(db_path)
-    out: list[tuple[str, Path]] = []
-    for mid, rel in pairs_raw:
-        full = processed_dir / rel
-        if full.exists():
-            out.append((mid, full))
-        if limit and len(out) >= limit:
-            break
-    return out
 
 
 # ─────────────────────────────────────────────────────────────

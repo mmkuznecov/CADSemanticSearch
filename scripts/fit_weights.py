@@ -57,7 +57,7 @@ def fit_rows(rows):
     result = minimize(loss, np.r_[prior, -3.0], bounds=[(0.05, 20)] * len(names) + [(None, None)])
     if not result.success:
         raise ValueError(result.message)
-    return dict(zip(names, result.x[:-1].tolist()))
+    return dict(zip(names, result.x[:-1].tolist(), strict=True))
 
 
 if __name__ == "__main__":

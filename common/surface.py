@@ -6,21 +6,20 @@ registration.py, build_pointclouds.py, and the two visualization scripts.
 
 from __future__ import annotations
 
-import logging
-
 import fpsample
 import numpy as np
 import trimesh
+from beartype import beartype
 
-log = logging.getLogger(__name__)
 
-
+@beartype
 def sample_points(mesh: trimesh.Trimesh, n: int = 4096) -> np.ndarray:
     """Plain uniform surface sample, returns (n, 3) float32."""
     pts, _ = trimesh.sample.sample_surface(mesh, n, seed=42)
     return pts.astype(np.float32)
 
 
+@beartype
 def sample_points_with_normals(
     mesh: trimesh.Trimesh,
     n: int = 4096,
@@ -48,6 +47,7 @@ def sample_points_with_normals(
     return pts, normals
 
 
+@beartype
 def sample_fps(
     mesh: trimesh.Trimesh,
     n_points: int = 4096,

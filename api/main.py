@@ -38,7 +38,7 @@ from datetime import datetime as _dt
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
-from typing import Literal, Optional
+from typing import Annotated, Literal, TypedDict
 
 import numpy as np
 import trimesh
@@ -47,12 +47,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-# Importing the embedders package auto-registers everything.
-import embedders  # noqa: F401
 from common import db as catalog_db
 from common.mesh_io import load_mesh, load_mesh_from_bytes, surface_genus
 from common.normalize import for_display, unit_sphere
-from embedders.base import EmbedderRegistry
+from embedders import EmbedderRegistry
 from embedders.physics import compute_voxel_features_viz
 from embedders.registration import align_meshes, load_points_by_id
 from indexer import CADIndex
@@ -91,7 +89,7 @@ _weights = dict(DEFAULT_WEIGHTS)
 
 
 @asynccontextmanager
-async def lifespan(app):
+async def lifespan(_app):
     startup()
     yield
 
@@ -169,7 +167,7 @@ class SearchHit(BaseModel):
 
 
 class SearchResponse(BaseModel):
-    query_model_id: Optional[str]
+    query_model_id: str | None
     results: list[SearchHit]
     embedder_used: str
     weights_used: dict[str, float]
@@ -259,10 +257,23 @@ def models(limit: int = 60, offset: int = 0, q: str = ""):
         return {
             "count": count,
             "models": [
-                dict(model_id=i, name=n or i, n_vertices=v, n_faces=f, mesh_url=f"/model/{i}/mesh")
+                {
+                    "model_id": i,
+                    "name": n or i,
+                    "n_vertices": v,
+                    "n_faces": f,
+                    "mesh_url": f"/model/{i}/mesh",
+                }
                 for i, n, v, f in rows
             ],
         }
+
+
+class DuplicatePair(TypedDict):
+    source: dict
+    target: dict
+    chamfer: float
+    hausdorff: float
 
 
 @app.get("/search/duplicates")
@@ -278,21 +289,25 @@ def duplicates(offset: int = Query(0, ge=0), limit: int = Query(24, ge=1, le=24)
             (limit, offset),
         ).fetchall()
     sources = {mid: name or mid for mid, _, name in rows}
-    pairs = []
+    pairs: list[DuplicatePair] = []
     try:
         for mid, hit, chamfer, hausdorff in candidate_pairs(
             _index, [(i, p) for i, p, _ in rows], PROCESSED_DIR, POINTCLOUDS_DIR, threshold=0.08
         ):
             pairs.append(
                 {
-                    "source": dict(model_id=mid, name=sources[mid], mesh_url=f"/model/{mid}/mesh"),
-                    "target": dict(
-                        model_id=hit.model_id,
-                        name=hit.name,
-                        mesh_url=f"/model/{hit.model_id}/mesh",
-                        components=hit.components,
-                        score=hit.score,
-                    ),
+                    "source": {
+                        "model_id": mid,
+                        "name": sources[mid],
+                        "mesh_url": f"/model/{mid}/mesh",
+                    },
+                    "target": {
+                        "model_id": hit.model_id,
+                        "name": hit.name,
+                        "mesh_url": f"/model/{hit.model_id}/mesh",
+                        "components": hit.components,
+                        "score": hit.score,
+                    },
                     "chamfer": chamfer,
                     "hausdorff": hausdorff,
                 }
@@ -307,7 +322,7 @@ def duplicates(offset: int = Query(0, ge=0), limit: int = Query(24, ge=1, le=24)
 
 
 @app.post("/features/preview")
-def preview(file: UploadFile = File(...)):
+def preview(file: Annotated[UploadFile, File()]):
     m = parse(read_upload(file), file.filename)
     return Response(content=m.export(file_type="ply"), media_type="model/ply")
 
@@ -374,7 +389,7 @@ def suggest_weights():
 
 @app.post("/search/upload", response_model=SearchResponse)
 def search_upload(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     k: int = Form(DEFAULT_K, ge=1, le=100),
     embedder: str = Form("fused"),
     mode: Literal["shape", "exact", "dimensions", "features", "partial", "mirror"] = Form("shape"),
@@ -511,29 +526,22 @@ def get_mesh(model_id: str):
 # ─────────────────────────────────────────────────────────────
 
 
+def voxel_grid(mesh: trimesh.Trimesh, resolution: int) -> dict:
+    try:
+        return compute_voxel_features_viz(mesh, max(4, min(32, resolution)))
+    except Exception as exc:
+        log.warning("Voxelisation failed: %s", exc)
+        raise HTTPException(500, f"Voxelisation failed: {exc}") from exc
+
+
 @app.post("/features/voxelize")
 def voxelize_mesh(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     resolution: int = Form(16),
 ):
     """Per-voxel Yarotsky features for an uploaded mesh."""
-    resolution = max(4, min(32, int(resolution)))
-    data = read_upload(file)
-    if not data:
-        raise HTTPException(400, "Empty file")
-
-    try:
-        mesh = load_mesh_from_bytes(data, file.filename)
-    except Exception as e:
-        raise HTTPException(422, f"Could not parse mesh: {e}")
-
-    try:
-        result = compute_voxel_features_viz(mesh, resolution)
-    except Exception as e:
-        log.warning(f"Voxelisation failed: {e}")
-        raise HTTPException(500, f"Voxelisation failed: {e}")
-
-    return JSONResponse(content=result)
+    mesh = parse(read_upload(file), file.filename)
+    return JSONResponse(content=voxel_grid(mesh, resolution))
 
 
 @app.post("/features/voxelize_by_id")
@@ -542,15 +550,8 @@ def voxelize_by_id(
     resolution: int = Form(16),
 ):
     """Same as /features/voxelize but for a catalogue mesh."""
-    resolution = max(4, min(32, int(resolution)))
-    mesh = _load_target_mesh(model_id)
-    try:
-        result = compute_voxel_features_viz(mesh, resolution)
-    except Exception as e:
-        log.warning(f"Voxelisation by id failed: {e}")
-        raise HTTPException(500, f"Voxelisation failed: {e}")
-    result["model_id"] = model_id
-    return JSONResponse(content=result)
+    result = voxel_grid(_load_target_mesh(model_id), resolution)
+    return JSONResponse(content={**result, "model_id": model_id})
 
 
 # ─────────────────────────────────────────────────────────────
@@ -560,7 +561,7 @@ def voxelize_by_id(
 
 @app.post("/align")
 def align_endpoint(
-    source_file: UploadFile = File(...),
+    source_file: Annotated[UploadFile, File()],
     target_model_id: str = Form(...),
     rotation_only: bool = Form(False),
     n_points: int = Form(4096, ge=128, le=16384),
@@ -575,13 +576,7 @@ def align_endpoint(
     applied directly to the React BufferGeometry after its existing
     .center() + .scale(). See common.normalize.for_display for details.
     """
-    data = read_upload(source_file)
-    if not data:
-        raise HTTPException(400, "Empty source file")
-    try:
-        source = load_mesh_from_bytes(data, source_file.filename)
-    except Exception as e:
-        raise HTTPException(422, f"Could not parse source mesh: {e}")
+    source = parse(read_upload(source_file), source_file.filename)
 
     if not catalog_db.get_mesh_path(DB_PATH, target_model_id):
         raise HTTPException(404, "Model not found")
@@ -622,7 +617,7 @@ def align_endpoint(
 
 @app.post("/feedback")
 def save_feedback(
-    query_file: UploadFile = File(...),
+    query_file: Annotated[UploadFile, File()],
     metadata: str = Form(...),
 ):
     FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
@@ -637,24 +632,21 @@ def save_feedback(
         fh.write(mesh_data)
 
     try:
-        meta = _json.loads(metadata)
-    except Exception:
-        meta = {"raw": metadata}
+        raw = _json.loads(metadata)
+    except ValueError:
+        raw = None
 
-    if not isinstance(meta, dict):
-        meta = {"raw": metadata}
-    # Best-effort: enrich metadata with query mesh stats. Failure here
-    # shouldn't break the save, since the raw mesh is already on disk.
-    try:
-        meta.setdefault("query", {})
-        meta["query"].update(
-            n_vertices=int(len(m.vertices)),
-            n_faces=int(len(m.faces)),
-            surface_area=float(m.area),
-            is_watertight=bool(m.is_watertight),
-        )
-    except Exception:
-        pass
+    meta: dict[str, object] = raw if isinstance(raw, dict) else {"raw": metadata}
+    query = meta.get("query")
+    if not isinstance(query, dict):
+        query = {}
+    query.update(
+        n_vertices=len(m.vertices),
+        n_faces=len(m.faces),
+        surface_area=float(m.area),
+        is_watertight=bool(m.is_watertight),
+    )
+    meta["query"] = query
 
     payload = {
         **meta,

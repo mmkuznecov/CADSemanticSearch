@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 import trimesh
@@ -140,23 +141,32 @@ def _pca_frame(P: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return c, V, w[order]
 
 
-def _pca_candidates(P: np.ndarray, Q: np.ndarray) -> list[dict]:
+class _Candidate(TypedDict):
+    R: np.ndarray
+    t: np.ndarray
+    P_aligned: np.ndarray
+    signs: tuple[int, int, int] | None
+    rms: float
+
+
+def _pca_candidates(P: np.ndarray, Q: np.ndarray) -> list[_Candidate]:
     """4 PCA-flip candidates (det = +1 for each)."""
     cP, VP, _ = _pca_frame(P)
     cQ, VQ, _ = _pca_frame(Q)
-    cands = []
+    cands: list[_Candidate] = []
     for s0 in (+1, -1):
         for s1 in (+1, -1):
             S = np.diag([s0, s1, s0 * s1])  # third sign keeps det = +1
             R = VQ @ S @ VP.T
             t = cQ - R @ cP
             cands.append(
-                dict(
-                    R=R,
-                    t=t,
-                    P_aligned=_apply_rt(P, R, t),
-                    signs=(s0, s1, s0 * s1),
-                )
+                {
+                    "R": R,
+                    "t": t,
+                    "P_aligned": _apply_rt(P, R, t),
+                    "signs": (s0, s1, s0 * s1),
+                    "rms": float("inf"),
+                }
             )
     return cands
 
@@ -188,7 +198,8 @@ def _icp(
     history: list[float] = []
 
     for it in range(max_iter):
-        d, idx = tQ.query(P_curr)
+        distances, idx = tQ.query(P_curr)
+        d = np.asarray(distances)
         Q_corr = Q[idx]
 
         if trimmed_ratio < 1.0:
@@ -297,10 +308,10 @@ def align_meshes(
     cands = _pca_candidates(P, Q)
     for c in cands:
         c["rms"] = float(np.sqrt(np.mean(tQ.query(c["P_aligned"])[0] ** 2)))
-    best = min(cands, key=lambda c: c["rms"])
+    best: _Candidate = min(cands, key=lambda c: c["rms"])
     # Near-symmetric objects can have unstable PCA axes.
     if rms_initial <= best["rms"]:
-        best = dict(R=np.eye(3), t=np.zeros(3), P_aligned=P, signs=None, rms=rms_initial)
+        best = {"R": np.eye(3), "t": np.zeros(3), "P_aligned": P, "signs": None, "rms": rms_initial}
 
     # ── ICP refinement ──────────────────────────────────────
     R_icp, t_icp, _, hist = _icp(
@@ -331,8 +342,8 @@ def align_meshes(
 
     # Always report all-point distances *after* applying the returned matrix.
     final = _apply_rt(P, R_tot, t_tot)
-    d = tQ.query(final)[0]
-    reverse = cKDTree(final).query(Q)[0]
+    d = np.asarray(tQ.query(final)[0])
+    reverse = np.asarray(cKDTree(final).query(Q)[0])
     rms_final = float(np.sqrt(np.mean(d**2)))
     extra = {}
     if deviations:

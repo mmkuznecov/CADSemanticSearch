@@ -10,9 +10,10 @@ combined/fused embedder for multi-signal search.
 
 from __future__ import annotations
 
+import builtins
 import logging
 from abc import ABC, abstractmethod
-from typing import ClassVar, Type
+from typing import ClassVar, TypeVar
 
 import numpy as np
 import trimesh
@@ -34,7 +35,7 @@ class BaseEmbedder(ABC):
     """
 
     name: ClassVar[str] = "base"
-    dim: ClassVar[int] = 0
+    dim: int = 0
 
     @abstractmethod
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
@@ -54,13 +55,16 @@ class BaseEmbedder(ABC):
 # ─────────────────────────────────────────────────────────────
 
 
+E = TypeVar("E", bound=BaseEmbedder)
+
+
 class EmbedderRegistry:
     """Singleton registry of all available embedder classes."""
 
-    _registry: dict[str, Type[BaseEmbedder]] = {}
+    _registry: ClassVar[dict[str, type[BaseEmbedder]]] = {}
 
     @classmethod
-    def register(cls, embedder_cls: Type[BaseEmbedder]) -> Type[BaseEmbedder]:
+    def register(cls, embedder_cls: type[E]) -> type[E]:
         """Decorator: @EmbedderRegistry.register"""
         cls._registry[embedder_cls.name] = embedder_cls
         return embedder_cls
@@ -69,18 +73,15 @@ class EmbedderRegistry:
     def get(cls, name: str, **kwargs) -> BaseEmbedder:
         """Instantiate a registered embedder by name."""
         if name not in cls._registry:
-            raise KeyError(
-                f"Embedder '{name}' not found. "
-                f"Available: {list(cls._registry.keys())}"
-            )
+            raise KeyError(f"Embedder '{name}' not found. Available: {list(cls._registry)}")
         return cls._registry[name](**kwargs)
 
     @classmethod
-    def list(cls) -> list[str]:
-        return list(cls._registry.keys())
+    def list(cls) -> builtins.list[str]:
+        return list(cls._registry)
 
     @classmethod
-    def all_instances(cls, **kwargs) -> list[BaseEmbedder]:
+    def all_instances(cls, **kwargs) -> builtins.list[BaseEmbedder]:
         """Instantiate all registered embedders (useful for fused search)."""
         return [klass(**kwargs) for klass in cls._registry.values()]
 
@@ -108,13 +109,17 @@ class FusedEmbedder(BaseEmbedder):
         normalize_children: bool = True,
     ):
         self.children = children
-        self.weights = weights or [1.0] * len(children)
+        if not children:
+            raise ValueError("FusedEmbedder needs at least one child")
+        if weights is not None and len(weights) != len(children):
+            raise ValueError("Expected one weight per embedder")
+        self.weights = weights if weights is not None else [1.0] * len(children)
         self.normalize_children = normalize_children
         self.dim = sum(c.dim for c in children)
 
     def embed(self, mesh: trimesh.Trimesh) -> np.ndarray:
         parts = []
-        for child, w in zip(self.children, self.weights):
+        for child, w in zip(self.children, self.weights, strict=True):
             try:
                 v = child.embed(mesh).astype(np.float32)
                 if self.normalize_children:

@@ -65,7 +65,7 @@ class CADIndex:
         self.db_path = Path(db_path)
 
         # Loaded indices: {embedder_name: faiss.Index}
-        self._indices: dict[str, "faiss.IndexFlatIP"] = {}
+        self._indices: dict[str, faiss.Index] = {}
         # ID mapping: {embedder_name: [model_id, ...]}
         self._id_maps: dict[str, list[str]] = {}
 

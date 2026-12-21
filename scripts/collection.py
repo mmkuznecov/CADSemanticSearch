@@ -70,11 +70,11 @@ def flange(holes=8, hub=28, bore=18, flange_radius=60, counter=True):
 def examples():
     variants = [
         ("Фланец с буртом", {}),
-        ("Фланец с высокой шейкой", dict(hub=38)),
-        ("Фланец проходной", dict(counter=False)),
-        ("Фланец на 6 отверстий", dict(holes=6)),
-        ("Фланец усиленный", dict(bore=12, flange_radius=66)),
-        ("Фланец на 4 отверстия", dict(holes=4, hub=24)),
+        ("Фланец с высокой шейкой", {"hub": 38}),
+        ("Фланец проходной", {"counter": False}),
+        ("Фланец на 6 отверстий", {"holes": 6}),
+        ("Фланец усиленный", {"bore": 12, "flange_radius": 66}),
+        ("Фланец на 4 отверстия", {"holes": 4, "hub": 24}),
     ]
     for i, (title, opts) in enumerate(variants):
         yield f"FL-{101 + i}", title, flange(**opts), "mm"
@@ -146,7 +146,7 @@ def build(dst, items, backend="flat"):
     idx = CADIndex(dst / "index", db, backend)
     for name in DEFAULTS:
         emb = EmbedderRegistry.get(name)
-        ok, fail = build_one_embedder(emb, pairs, idx, 512, 1, 32)
+        _, fail = build_one_embedder(emb, pairs, idx, 512, 1, 32)
         if fail:
             raise ValueError(f"{name}: {fail} failed")
         idx.save(name)

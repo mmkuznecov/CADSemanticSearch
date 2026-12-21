@@ -14,17 +14,16 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional, Union
 
 import numpy as np
 import trimesh
 
 log = logging.getLogger(__name__)
 
-PathLike = Union[str, Path]
+PathLike = str | Path
 
 
-def _flatten_and_check(mesh) -> Optional[trimesh.Trimesh]:
+def _flatten_and_check(mesh) -> trimesh.Trimesh | None:
     """Concatenate Scenes and reject empties. Returns None on failure."""
     if isinstance(mesh, trimesh.Scene):
         try:
@@ -49,8 +48,8 @@ def load_mesh(
     source: PathLike,
     *,
     process: bool = False,
-    file_type: Optional[str] = None,
-) -> Optional[trimesh.Trimesh]:
+    file_type: str | None = None,
+) -> trimesh.Trimesh | None:
     """Load a mesh from a file path. Returns None on failure or empty mesh.
 
     Scenes are flattened by concatenating all geometries. Pass `file_type`
@@ -100,7 +99,7 @@ def load_mesh_from_bytes(
 def load_mesh_from_buffer(
     buf: io.BytesIO | bytes,
     file_type: str,
-) -> Optional[trimesh.Trimesh]:
+) -> trimesh.Trimesh | None:
     """In-memory loader for known file types (used by dataset processor)."""
     if isinstance(buf, bytes):
         buf = io.BytesIO(buf)

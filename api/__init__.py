@@ -7,6 +7,13 @@ Or as a module:
     python -m api.main
 """
 
-from .main import app
-
 __all__ = ["app"]
+
+
+def __getattr__(name: str):
+    # Keep "from api import app" without loading HTTP routes for CLI imports of api.search.
+    if name == "app":
+        from .main import app
+
+        return app
+    raise AttributeError(name)
