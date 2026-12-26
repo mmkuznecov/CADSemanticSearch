@@ -35,6 +35,7 @@ import os
 import uuid as _uuid
 from contextlib import asynccontextmanager
 from datetime import datetime as _dt
+from itertools import islice
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -655,7 +656,7 @@ def save_feedback(
         "query_mesh_file": mesh_filename,
     }
     json_path = FEEDBACK_DIR / f"{feedback_id}.json"
-    with open(json_path, "w") as fh:
+    with open(json_path, "w", encoding="utf-8") as fh:
         _json.dump(payload, fh, indent=2, ensure_ascii=False)
 
     log.info(f"Feedback saved: {feedback_id}  ({mesh_filename})")
@@ -668,25 +669,18 @@ def save_feedback(
 
 @app.get("/feedback")
 def list_feedback(limit: int = Query(50, ge=1, le=500)):
-    FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
-    files = sorted(FEEDBACK_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    entries = []
-    for p in files[:limit]:
-        try:
-            with open(p) as fh:
-                d = _json.load(fh)
-            entries.append(
-                {
-                    "feedback_id": d.get("feedback_id"),
-                    "rating": d.get("rating"),
-                    "timestamp": d.get("timestamp"),
-                    "comment": d.get("comment", ""),
-                    "comparison": d.get("comparison", {}),
-                    "query": d.get("query", {}),
-                }
-            )
-        except Exception:
-            pass
+    recent = read_entries(FEEDBACK_DIR, newest_first=True)
+    entries = [
+        {
+            "feedback_id": entry.get("feedback_id"),
+            "rating": entry.get("rating"),
+            "timestamp": entry.get("timestamp"),
+            "comment": entry.get("comment", ""),
+            "comparison": entry.get("comparison", {}),
+            "query": entry.get("query", {}),
+        }
+        for entry in islice(recent, limit)
+    ]
     return {"count": len(entries), "entries": entries}
 
 

@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -9,15 +11,23 @@ from scipy.optimize import minimize
 
 from api.search import DEFAULT_WEIGHTS
 
+log = logging.getLogger(__name__)
 MIN_RATINGS = 3
 
 
-def read_entries(folder):
-    for path in sorted(folder.glob("*.json")):
+def read_entries(folder: Path, *, newest_first: bool = False) -> Iterator[dict]:
+    """Read valid feedback objects in stable order, optionally by modification time."""
+    paths = sorted(folder.glob("*.json"))
+    if newest_first:
+        paths.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    for path in paths:
         try:
-            yield json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("Skipping unreadable feedback %s: %s", path.name, exc)
             continue
+        if isinstance(entry, dict):
+            yield entry
 
 
 def training_rows(entries):

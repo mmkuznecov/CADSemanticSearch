@@ -1,6 +1,7 @@
 """The optional search controls must not change other searches or the index."""
 
 import json
+import os
 
 import pytest
 import trimesh
@@ -108,6 +109,21 @@ def test_weights_are_local_to_request(client):
     ]:
         assert search(client, weights=raw).status_code == 422
     assert search(client, mode="features", weights='{"yarotsky":1}').status_code == 422
+
+
+def test_feedback_limit_counts_only_readable_entries(client, tmp_path):
+    for timestamp, value in enumerate(
+        ['{"feedback_id":"old"}', '{"feedback_id":"recent","comment":"Подходит"}', "[]", "{"],
+        start=1,
+    ):
+        path = tmp_path / f"{timestamp}.json"
+        path.write_text(value, encoding="utf-8")
+        os.utime(path, (timestamp, timestamp))
+
+    result = client.get("/feedback", params={"limit": 1}).json()
+    assert result["count"] == 1
+    assert result["entries"][0]["feedback_id"] == "recent"
+    assert result["entries"][0]["comment"] == "Подходит"
 
 
 def test_training_preview_does_not_apply_weights(client, tmp_path, catalogue):
